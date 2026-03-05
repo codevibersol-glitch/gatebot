@@ -1,0 +1,145 @@
+"""
+gatebot/config.py
+All application-wide constants, color theme, strategy definitions.
+"""
+
+# ── Application ──────────────────────────────────────────────────────────────
+APP_NAME        = "Gate.io Trading Terminal"
+APP_VERSION     = "2.0.0"
+LOG_FILE        = "trades.log"
+REFRESH_INTERVAL    = 30   # seconds between automatic data refreshes
+BOT_CHECK_INTERVAL  = 60   # default bot strategy evaluation interval (s)
+MAX_LOG_LINES       = 300
+WATCHLIST_REFRESH   = 5    # seconds between watchlist ticker updates
+
+# ── Trading ───────────────────────────────────────────────────────────────────
+TIMEFRAMES = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"]
+
+# ── Trading Products ────────────────────────────────────────────────────
+PRODUCT_TYPES = ["spot", "futures_usdt", "futures_dlt"]  # spot, USDT futures, delivery futures
+
+DEFAULT_PAIRS = [
+    # Regular Spot
+    "BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT",
+    "ADA/USDT", "DOGE/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
+    "UNI/USDT", "ATOM/USDT", "LTC/USDT", "BCH/USDT", "NEAR/USDT",
+    "PEPE/USDT",
+    # Whitelisted Leveraged Tokens
+    "BTC3L/USDT", "BTC3S/USDT",   # BTC 3x Long/Short
+    "ETH3L/USDT", "ETH3S/USDT",   # ETH 3x Long/Short  (ETH5LUSDT whitelisted too)
+    "BTC5L/USDT", "BTC5S/USDT",   # BTC 5x Long/Short
+    "ETH5L/USDT", "ETH5S/USDT",   # ETH 5x Long/Short
+    "DOGE3L/USDT", "DOGE3S/USDT", # DOGE 3x Long/Short
+    "DOGE5L/USDT", "DOGE5S/USDT", # DOGE 5x Long/Short
+]
+
+WATCHLIST_DEFAULT = DEFAULT_PAIRS[:12]
+
+STRATEGIES = [
+    # Classic (Proven)
+    "MA Crossover",
+    "RSI Oscillator",
+    "MACD",
+    "Bollinger Bands",
+    "Mean Reversion",
+    # Advanced (High effectiveness, lesser-known)
+    "Supertrend",        # ⭐ Best for trending crypto markets
+    "Hull MA",           # ⭐ Reduced lag, early trend detection
+    "VWAP Bands",        # ⭐ Institutional favorite
+    "Keltner Channel",   # ⭐ Better than Bollinger for trends
+    "STC (Schaff)",      # ⭐ Smooth trend cycle indicator
+    "EMA Ribbon",        # ⭐ Multi-MA trend confirmation
+]
+
+# Note: Full STRATEGY_PARAMS moved to strategies.py
+# This is a minimal reference - the strategies.py file has complete definitions
+STRATEGY_PARAMS = {
+    # Classic
+    "MA Crossover": [
+        {"name": "fast", "label": "Fast Period", "default": "10", "type": "int"},
+        {"name": "slow", "label": "Slow Period", "default": "50", "type": "int"},
+        {"name": "ma_type", "label": "MA Type", "default": "EMA", "type": "choice", "choices": ["EMA", "SMA"]},
+    ],
+    "RSI Oscillator": [
+        {"name": "period", "label": "RSI Period", "default": "14", "type": "int"},
+        {"name": "oversold", "label": "Oversold", "default": "30", "type": "int"},
+        {"name": "overbought", "label": "Overbought", "default": "70", "type": "int"},
+    ],
+    "MACD": [
+        {"name": "fast", "label": "Fast EMA", "default": "12", "type": "int"},
+        {"name": "slow", "label": "Slow EMA", "default": "26", "type": "int"},
+        {"name": "signal", "label": "Signal", "default": "9", "type": "int"},
+    ],
+    "Bollinger Bands": [
+        {"name": "period", "label": "Period", "default": "20", "type": "int"},
+        {"name": "std_dev", "label": "Std Dev", "default": "2.0", "type": "float"},
+    ],
+    "Mean Reversion": [
+        {"name": "period", "label": "Lookback", "default": "20", "type": "int"},
+        {"name": "threshold", "label": "Threshold %", "default": "1.5", "type": "float"},
+    ],
+    # Advanced
+    "Supertrend": [
+        {"name": "period", "label": "Period", "default": "10", "type": "int"},
+        {"name": "multiplier", "label": "Multiplier", "default": "3.0", "type": "float"},
+    ],
+    "Hull MA": [
+        {"name": "period", "label": "HMA Period", "default": "21", "type": "int"},
+    ],
+    "VWAP Bands": [
+        {"name": "period", "label": "Period", "default": "20", "type": "int"},
+        {"name": "std_dev", "label": "Std Dev", "default": "2.0", "type": "float"},
+    ],
+    "Keltner Channel": [
+        {"name": "ema_period", "label": "EMA Period", "default": "20", "type": "int"},
+        {"name": "atr_period", "label": "ATR Period", "default": "10", "type": "int"},
+        {"name": "multiplier", "label": "Multiplier", "default": "2.0", "type": "float"},
+    ],
+    "STC (Schaff)": [
+        {"name": "fast", "label": "Fast EMA", "default": "12", "type": "int"},
+        {"name": "slow", "label": "Slow EMA", "default": "26", "type": "int"},
+        {"name": "cycle", "label": "Cycle", "default": "10", "type": "int"},
+    ],
+    "EMA Ribbon": [
+        {"name": "short", "label": "Short EMA", "default": "8", "type": "int"},
+        {"name": "medium", "label": "Medium EMA", "default": "21", "type": "int"},
+        {"name": "long", "label": "Long EMA", "default": "55", "type": "int"},
+    ],
+}
+
+# ── Color Theme (Catppuccin Mocha-inspired terminal dark) ─────────────────────
+BG_DARKEST  = "#11111b"   # window chrome
+BG_DARK     = "#1e1e2e"   # main background
+BG_MID      = "#252535"   # panels / cards
+BG_PANEL    = "#2e2e45"   # headers / elevated
+BG_HOVER    = "#363650"   # hover state
+BORDER      = "#45475a"   # subtle border
+
+FG_MAIN     = "#cdd6f4"   # primary text
+FG_DIM      = "#6c7086"   # secondary / disabled text
+FG_BRIGHT   = "#e6e9f8"   # emphasis text
+
+ACCENT      = "#89b4fa"   # blue accent (links, active tabs)
+ACCENT2     = "#cba6f7"   # purple accent
+GREEN       = "#a6e3a1"   # profit / buy
+RED         = "#f38ba8"   # loss / sell
+YELLOW      = "#f9e2af"   # warning
+ORANGE      = "#fab387"   # info / neutral
+TEAL        = "#94e2d5"   # positions / open
+
+# Chart-specific colors
+CANDLE_BULL  = "#26a69a"
+CANDLE_BEAR  = "#ef5350"
+CHART_GRID   = "#2a2a40"
+CHART_BG     = "#181825"
+
+# ── Notifications ──────────────────────────────────────────────────────────────
+TELEGRAM_ENABLED = True
+TELEGRAM_BOT_TOKEN = "8405807503:AAH_hN-i1cS3SgLrmHF25ZX9aC9GqE2zNQg"
+TELEGRAM_CHAT_ID = "6223541103"
+
+FONT_MONO   = ("Consolas", 10)
+FONT_MONO_S = ("Consolas", 9)
+FONT_MONO_L = ("Consolas", 12)
+FONT_BOLD   = ("Consolas", 10, "bold")
+FONT_TITLE  = ("Consolas", 14, "bold")
