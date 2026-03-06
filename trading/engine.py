@@ -45,8 +45,14 @@ class Position:
     def update_pnl(self, current_price: float) -> None:
         """Update PnL based on current price."""
         sign = 1 if self.side == "buy" else -1
+        
+        # Calculate PnL percentage
         self.pnl_pct = sign * (current_price - self.entry_price) / self.entry_price * 100.0
-        self.pnl_usd = self.pnl_pct / 100.0 * self.notional
+        
+        # Calculate PnL in USD based on actual position value (qty * current_price)
+        # This is more accurate for spot/leveraged tokens
+        current_value = self.qty * current_price
+        self.pnl_usd = sign * (current_value - (self.qty * self.entry_price))
         
         # Update peak for trailing stop
         if self.side == "buy":
@@ -99,7 +105,13 @@ class BotEngine:
     Optimized for small accounts with strict risk management.
     """
 
-    def __init__(self, exchange: ExchangeWrapper, gui_queue: queue.Queue) -> None:
+    def __init__(
+        self,
+        exchange: ExchangeWrapper,
+        gui_queue: queue.Queue,
+        global_max_positions: int = 3,
+        rescan_callback=None,
+    ) -> None:
         self.exchange = exchange
         self.gui_queue = gui_queue
         self._configs: list[BotConfig] = []
@@ -110,10 +122,22 @@ class BotEngine:
         self._total_pnl = 0.0
         self._win_count = 0
         self._loss_count = 0
-        
+
+        # Global position ceiling (enforced across all configs)
+        self._global_max_positions: int = global_max_positions
+        # Callback fired (in daemon thread) when a position closes and a slot opens
+        self._rescan_callback = rescan_callback
+        # Lock protecting _configs for concurrent reads/writes
+        self._config_lock = threading.Lock()
+
         # Cooldown tracking - prevent immediate re-entry after close
         self._last_close_time: Dict[str, float] = {}  # symbol -> timestamp
-        self._cooldown_seconds = 30  # Wait 30 seconds after close before re-entering
+        self._cooldown_seconds = config.SCANNER_COOLDOWN_SECONDS
+
+        # Telegram position summary
+        self._last_summary_time: float = 0
+        self._summary_interval: int = 150  # 2.5 minutes (150 seconds)
+        self._summary_sent: bool = False
 
     # ------------------------------------------------------------------ #
     # PUBLIC API
@@ -152,20 +176,89 @@ class BotEngine:
         return dict(self._positions)
 
     def force_close(self, symbol: str) -> None:
-        """Manually close an open position at current market price."""
+        """Manually close an open position at current market price.
+
+        Works even if the position is not in local state (orphaned wallet balance).
+        """
         pos = self._positions.get(symbol)
-        if pos is None:
-            logger.warning(f"force_close: no position for {symbol}")
+
+        # Always check actual spot balance — source of truth is the exchange
+        base = symbol.split("/")[0]
+        try:
+            balance = self.exchange.fetch_balance()
+            qty_to_sell = float((balance.get(base) or {}).get("free", 0) or 0)
+        except Exception as e:
+            self._emit_log(f"[ERROR] force_close: could not fetch balance for {base}: {e}")
             return
-        cfg = next((c for c in self._configs if c.symbol == symbol), None)
-        if cfg is None:
+
+        if qty_to_sell <= 0:
+            self._emit_log(f"[WARN] force_close: no {base} balance on Gate.io — already sold?")
+            if pos is not None:
+                del self._positions[symbol]
+            # Clear UI slot regardless
+            try:
+                self.gui_queue.put_nowait({"type": "position_update",
+                                           "data": {"symbol": symbol, "closed": True}})
+            except Exception:
+                pass
             return
+
+        # Fetch current price
         try:
             ticker = self.exchange.fetch_ticker(symbol)
-            price = ticker.get("last") or pos.entry_price
+            price = float(ticker.get("last") or 0)
         except Exception:
+            price = 0.0
+        if not price and pos:
             price = pos.entry_price
-        self._close_position(cfg, pos, price, "MANUAL")
+        if not price:
+            self._emit_log(f"[ERROR] force_close: cannot determine price for {symbol}")
+            return
+
+        self._emit_log(f"[FORCE SELL] Selling {qty_to_sell} {base} @ ~${price:.4f}")
+        params = {
+            "clientOrderId": f"{symbol.replace('/', '')}_close_{int(time.time())}",
+            "type": "market",
+            "account_type": "spot",
+        }
+        result = self.exchange.place_order(symbol, "sell", "market", qty_to_sell, params=params)
+
+        if not result:
+            self._emit_log(f"[SELL FAILED] force_close: order rejected for {symbol}")
+            return
+
+        self._emit_log(f"[FORCE SELL] Done: {symbol} order id={result.get('id', 'N/A')}")
+
+        # Clean up local state if position was tracked
+        if pos is not None:
+            sign = 1 if pos.side == "buy" else -1
+            pnl_pct = sign * (price - pos.entry_price) / pos.entry_price * 100.0
+            pnl_usd = pnl_pct / 100.0 * pos.notional
+            self._total_pnl += pnl_usd
+            if pnl_usd > 0:
+                self._win_count += 1
+            else:
+                self._loss_count += 1
+            sign_str = "+" if pnl_usd >= 0 else ""
+            self._emit_log(
+                f"💰 EXIT {symbol} [MANUAL] @ ${price:.4f} | "
+                f"PnL: {sign_str}{pnl_usd:.2f} USD ({sign_str}{pnl_pct:.2f}%)"
+            )
+            self._emit_trade({
+                "type": "exit", "symbol": symbol, "side": pos.side,
+                "qty": qty_to_sell, "entry": pos.entry_price, "exit": price,
+                "pnl_usd": pnl_usd, "pnl_pct": pnl_pct, "reason": "MANUAL",
+            })
+            del self._positions[symbol]
+            self._last_close_time[symbol] = time.time()
+            self._notify(f"💰 Exit: {symbol}", f"[MANUAL] @ ${price:.4f}")
+
+        # Always notify UI to clear the slot, even for orphaned positions
+        try:
+            self.gui_queue.put_nowait({"type": "position_update",
+                                       "data": {"symbol": symbol, "closed": True}})
+        except Exception:
+            pass
 
     def get_stats(self) -> dict:
         """Get trading statistics."""
@@ -180,6 +273,24 @@ class BotEngine:
             "open_positions": len(self._positions),
         }
 
+    def update_configs(self, new_configs: list) -> None:
+        """
+        Atomically replace the config list while keeping configs for symbols
+        that have open positions. Safe to call from any thread.
+        """
+        with self._config_lock:
+            active_symbols = set(self._positions.keys())
+            # Preserve configs for symbols with open positions
+            kept = [c for c in self._configs if c.symbol in active_symbols]
+            existing = {c.symbol for c in kept}
+            # Add new configs only for symbols not already managed
+            added = [c for c in new_configs if c.symbol not in existing]
+            self._configs = kept + added
+            self._emit_log(
+                f"[CONFIG] Updated: kept={len(kept)} (open positions), "
+                f"added={len(added)}, total={len(self._configs)}"
+            )
+
     # ------------------------------------------------------------------ #
     # POSITION RECOVERY
     # ------------------------------------------------------------------ #
@@ -189,28 +300,12 @@ class BotEngine:
         On (re)start, check exchange balance for each configured symbol.
         If we hold a non-trivial amount of the base currency, reconstruct a
         Position so the bot can manage SL/TP and display it in the UI.
+
+        Tries to fetch actual entry price from order history.
         """
         self._emit_log("[RECOVER] Scanning exchange balance for open positions...")
 
-        # Warn about any non-quote balances not covered by current configs
-        try:
-            full_balance = self.exchange.fetch_balance()
-            _quote = {"USDT", "USDC", "BTC", "ETH", "BNB", "BUSD", "DAI"}
-            configured_bases = {c.symbol.split("/")[0] for c in self._configs}
-            for currency, info in full_balance.items():
-                if currency in _quote:
-                    continue
-                total = float(info.get("total") or 0)
-                if total <= 0:
-                    continue
-                if currency not in configured_bases:
-                    self._emit_log(
-                        f"⚠️  [RECOVER] Untracked holding: {total:.6f} {currency} "
-                        f"→ set bot pair to {currency}/USDT to recover & manage this"
-                    )
-        except Exception:
-            pass
-
+        # First pass: recover positions for configured symbols
         for cfg in self._configs:
             if cfg.symbol in self._positions:
                 continue
@@ -231,41 +326,143 @@ class BotEngine:
                     self._emit_log(f"[RECOVER] No {base} balance — no position to recover")
                     continue
 
+                # Get actual average cost basis from exchange API
+                entry_price = None
+                try:
+                    cost_info = self.exchange.get_average_cost(cfg.symbol)
+                    if 'average_cost' in cost_info:
+                        entry_price = cost_info['average_cost']
+                        self._emit_log(
+                            f"[RECOVER] {cfg.symbol}: Found ACTUAL avg cost from API: "
+                            f"${entry_price:.4f} ({cost_info['trade_count']} trades)"
+                        )
+                except Exception as cost_error:
+                    self._emit_log(f"[RECOVER] {cfg.symbol}: Could not fetch avg cost: {cost_error}")
+
+                # Fallback to current price if no trade history
                 ticker = self.exchange.fetch_ticker(cfg.symbol)
                 current_price = float(ticker.get("last") or 0)
                 if not current_price:
-                    self._emit_log(f"[RECOVER] Could not fetch price for {cfg.symbol}")
+                    self._emit_log(f"[RECOVER] {cfg.symbol}: Could not fetch price")
                     continue
 
-                notional = base_total * current_price
-                if notional < 0.5:
-                    self._emit_log(f"[RECOVER] {base} balance too small (${notional:.4f}) — ignoring dust")
+                # Use actual entry price if found, otherwise use current price
+                if entry_price is None:
+                    entry_price = current_price
+                    self._emit_log(f"[RECOVER] {cfg.symbol}: Using current price ${current_price:.4f} as entry (no trade history)")
+
+                notional = base_total * entry_price
+                if notional < 2.0:
+                    self._emit_log(f"[RECOVER] {base} balance too small (${notional:.4f}) — ignoring dust (<$2)")
                     continue
 
-                sl_price = current_price * (1 - cfg.stop_loss_pct / 100)
-                tp_price = current_price * (1 + cfg.take_profit_pct / 100)
+                sl_price = entry_price * (1 - cfg.stop_loss_pct / 100)
+                tp_price = entry_price * (1 + cfg.take_profit_pct / 100)
 
                 pos = Position(
                     symbol=cfg.symbol,
                     side="buy",
-                    entry_price=current_price,
+                    entry_price=entry_price,
                     qty=base_total,
                     peak_price=current_price,
                     stop_loss_price=sl_price,
                     take_profit_price=tp_price,
                     leverage=cfg.leverage if cfg.product_type != "spot" else 1,
+                    notional=notional,
                 )
                 self._positions[cfg.symbol] = pos
                 self._emit_log(
                     f"✅ [RECOVER] Restored position: {base_total:.6f} {base} "
-                    f"@ ${current_price:.4f} | notional=${notional:.2f} "
+                    f"@ ${entry_price:.4f} (current: ${current_price:.4f}) | notional=${notional:.2f} "
                     f"| SL:${sl_price:.4f} TP:${tp_price:.4f}"
                 )
-                self._emit_position_update(pos)
+                self._emit_position_update(pos, current_price)
 
             except Exception as e:
                 self._emit_log(f"[RECOVER] Error scanning {cfg.symbol}: {e}")
                 logger.warning(f"Position recovery failed for {cfg.symbol}: {e}")
+
+        # Second pass: recover positions for untracked holdings (balances without configs)
+        try:
+            full_balance = self.exchange.fetch_balance()
+            _quote = {"USDT", "USDC", "BTC", "ETH", "BNB", "BUSD", "DAI"}
+            configured_bases = {c.symbol.split("/")[0] for c in self._configs}
+            
+            for currency, info in full_balance.items():
+                if currency in _quote:
+                    continue
+                total = float(info.get("total") or 0)
+                if total <= 0:
+                    continue
+                    
+                symbol = f"{currency}/USDT"
+                
+                # Skip if already recovered or has a config
+                if symbol in self._positions:
+                    continue
+                if currency in configured_bases:
+                    continue
+                
+                # Get current price
+                try:
+                    ticker = self.exchange.fetch_ticker(symbol)
+                    current_price = float(ticker.get("last") or 0)
+                    if not current_price:
+                        self._emit_log(f"[RECOVER] {symbol}: Could not fetch price — skipping")
+                        continue
+                except Exception:
+                    self._emit_log(f"[RECOVER] {symbol}: No market found — skipping")
+                    continue
+                
+                # Get actual average cost basis from exchange API
+                entry_price = None
+                try:
+                    cost_info = self.exchange.get_average_cost(symbol)
+                    if 'average_cost' in cost_info:
+                        entry_price = cost_info['average_cost']
+                        self._emit_log(
+                            f"[RECOVER] {symbol}: Found ACTUAL avg cost from API: "
+                            f"${entry_price:.4f} ({cost_info['trade_count']} trades)"
+                        )
+                except Exception as cost_error:
+                    self._emit_log(f"[RECOVER] {symbol}: Could not fetch avg cost: {cost_error}")
+                
+                # Fallback to current price if no trade history
+                if entry_price is None:
+                    entry_price = current_price
+                    self._emit_log(f"[RECOVER] {symbol}: Using current price ${current_price:.4f} as entry (no trade history)")
+                
+                notional = total * entry_price
+                if notional < 2.0:
+                    self._emit_log(f"[RECOVER] {currency} balance too small (${notional:.4f}) — ignoring dust (<$2)")
+                    continue
+                
+                # Use default SL/TP percentages from config
+                sl_price = entry_price * (1 - config.AUTO_DEFAULT_SL_PCT / 100)
+                tp_price = entry_price * (1 + config.AUTO_DEFAULT_TP_PCT / 100)
+                
+                pos = Position(
+                    symbol=symbol,
+                    side="buy",
+                    entry_price=entry_price,
+                    qty=total,
+                    peak_price=current_price,
+                    stop_loss_price=sl_price,
+                    take_profit_price=tp_price,
+                    leverage=1,
+                    notional=notional,
+                )
+                self._positions[symbol] = pos
+                self._emit_log(
+                    f"✅ [RECOVER] Restored UNTRACKED position: {total:.6f} {currency} "
+                    f"@ ${entry_price:.4f} (current: ${current_price:.4f}) | notional=${notional:.2f} "
+                    f"| SL:${sl_price:.4f} TP:${tp_price:.4f}"
+                )
+                self._emit_position_update(pos, current_price)
+                
+        except Exception as e:
+            self._emit_log(f"[RECOVER] Error scanning untracked holdings: {e}")
+            logger.warning(f"Untracked holdings recovery failed: {e}")
 
     # ------------------------------------------------------------------ #
     # MAIN LOOP
@@ -276,35 +473,215 @@ class BotEngine:
         logger.info(f"Bot loop started with {len(self._configs)} configurations")
         self._recover_positions()
 
+        # Send initial position summary after startup
+        self._last_summary_time = time.time() - self._summary_interval  # Send first summary soon
+
         while not self._stop_event.is_set():
-            for cfg in self._configs:
+            # Snapshot configs under lock so update_configs() is thread-safe
+            with self._config_lock:
+                configs_snapshot = list(self._configs)
+
+            # Batch-fetch real-time prices for all open positions in ONE API call
+            price_map: dict = {}
+            if self._positions:
+                try:
+                    tickers = self.exchange.fetch_tickers(list(self._positions.keys()))
+                    for sym, tick in tickers.items():
+                        p = float(tick.get("last") or tick.get("close") or 0)
+                        if p > 0:
+                            price_map[sym] = p
+                except Exception as e:
+                    logger.debug(f"Batch ticker fetch failed: {e}")
+
+            for cfg in configs_snapshot:
                 if self._stop_event.is_set():
                     break
                 try:
                     strategy = get_strategy(cfg.strategy_name, cfg.strategy_params)
                     logger.debug(f"Evaluating {cfg.symbol} with {cfg.strategy_name}")
-                    self._execute_cycle(cfg, strategy)
+                    self._execute_cycle(cfg, strategy, price_map)
                 except Exception as e:
                     logger.error(f"Cycle error ({cfg.symbol}): {e}")
                     self._emit_log(f"❌ [ERROR] {cfg.symbol}: {e}")
 
+            # Send periodic position summary via Telegram
+            self._send_position_summary()
+
             # Wait for next cycle
-            interval = self._configs[0].interval if self._configs else 60
+            with self._config_lock:
+                interval = self._configs[0].interval if self._configs else 60
             logger.debug(f"Bot loop sleeping for {interval} seconds")
             self._stop_event.wait(timeout=interval)
+    
+    def _send_position_summary(self) -> None:
+        """Send periodic position summary via Telegram with REAL-TIME API data."""
+        now = time.time()
+        
+        # Check if it's time to send summary
+        if now - self._last_summary_time < self._summary_interval:
+            return
+        
+        # Only send if we have positions
+        if not self._positions:
+            return
+        
+        try:
+            # Fetch REAL data from API for each position
+            summary_lines = []
+            total_pnl = 0.0
+            total_value = 0.0
+            total_cost_basis = 0.0
+            verification_warnings = []
+            
+            for symbol, pos in self._positions.items():
+                # Get current price from exchange
+                ticker = self.exchange.fetch_ticker(symbol)
+                current_price = ticker.get('last', pos.entry_price) if ticker else pos.entry_price
+                
+                # Get ACTUAL average cost basis from API (REAL entry price)
+                cost_info = self.exchange.get_average_cost(symbol)
+                if 'average_cost' in cost_info:
+                    # Use REAL average cost from API
+                    avg_cost = cost_info['average_cost']
+                    cost_basis = cost_info['total_cost']
+                    
+                    # Calculate REAL PnL based on actual cost basis
+                    current_value = pos.qty * current_price
+                    position_pnl = current_value - cost_basis
+                    position_pnl_pct = (position_pnl / cost_basis * 100) if cost_basis > 0 else 0
+                    
+                    self._emit_log(
+                        f"[PnL] {symbol}: Cost=${cost_basis:.2f}, "
+                        f"Value=${current_value:.2f}, PnL=${position_pnl:.2f} ({position_pnl_pct:+.2f}%)"
+                    )
+                else:
+                    # Fallback to old calculation if no trade history
+                    avg_cost = pos.entry_price
+                    cost_basis = pos.qty * pos.entry_price
+                    current_value = pos.qty * current_price
+                    position_pnl = current_value - cost_basis
+                    position_pnl_pct = (position_pnl / cost_basis * 100) if cost_basis > 0 else 0
+                
+                total_pnl += position_pnl
+                total_value += current_value
+                total_cost_basis += cost_basis
+                
+                # Verify position against exchange (for spot)
+                if self.exchange.product_type == "spot":
+                    verification = self.exchange.verify_spot_position(symbol, pos.qty, avg_cost)
+                    if not verification.get('matches', True):
+                        diff_pct = verification.get('difference_pct', 0)
+                        verification_warnings.append(
+                            f"⚠️ {symbol}: Qty mismatch ({diff_pct:+.2f}%)"
+                        )
+                
+                # Format position info - PROFESSIONAL FORMAT (no HTML)
+                pnl_sign = "+" if position_pnl >= 0 else ""
+                pnl_emoji = "🟢" if position_pnl >= 0 else "🔴"
+                
+                # Calculate 24h change if available
+                price_change_24h = ""
+                if ticker:
+                    change_pct = ticker.get('changePercentage', 0)
+                    if change_pct:
+                        change_sign = "+" if change_pct >= 0 else ""
+                        price_change_24h = f" | 24h: {change_sign}{change_pct:.1f}%"
+                
+                # Clean professional format
+                summary_lines.append(
+                    f"{pnl_emoji} *{symbol}*\n"
+                    f"    Qty: {pos.qty:.4f} | Avg: ${avg_cost:.4f} | Now: ${current_price:.4f}{price_change_24h}\n"
+                    f"    Value: ${current_value:.2f} (Cost: ${cost_basis:.2f})\n"
+                    f"    {pnl_emoji} P&L: {pnl_sign}${position_pnl:.2f} ({pnl_sign}{position_pnl_pct:.2f}%)\n"
+                    f"    SL: ${pos.stop_loss_price:.4f} | TP: ${pos.take_profit_price:.4f}"
+                )
+            
+            # Build summary message - PROFESSIONAL HEADER
+            num_positions = len(summary_lines)
+            if num_positions > 1:
+                header = f"📊 *POSITION SUMMARY ({num_positions})*\n" + "─" * 40
+            else:
+                header = f"📈 *POSITION UPDATE*\n" + "─" * 40
+            
+            message_parts = [header, "", '\n\n'.join(summary_lines), ""]
+            
+            # Add verification warnings if any
+            if verification_warnings:
+                message_parts.append("⚠️ *Warnings:*")
+                message_parts.append('\n'.join(verification_warnings))
+                message_parts.append("")
+            
+            # Add totals - PROFESSIONAL FOOTER
+            total_pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
+            pnl_sign = "+" if total_pnl >= 0 else ""
+            pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
+            
+            message_parts.extend([
+                "─" * 40,
+                f"💰 *Portfolio Value:* ${total_value:.2f} (Cost: ${total_cost_basis:.2f})",
+                f"{pnl_emoji} *Total P&L:* {pnl_sign}${total_pnl:.2f} ({pnl_sign}{total_pnl_pct:.2f}%)",
+                f"⏰ {time.strftime('%Y-%m-%d %H:%M:%S')}"
+            ])
+            
+            message = '\n'.join(message_parts)
+            
+            # Send via Telegram with Markdown parsing
+            if config.TELEGRAM_ENABLED:
+                from gatebot.utils.notifications import telegram_notify
+                success = telegram_notify(
+                    config.TELEGRAM_BOT_TOKEN,
+                    config.TELEGRAM_CHAT_ID,
+                    "Position Summary",
+                    message,
+                    parse_mode="Markdown"  # Use Markdown instead of HTML
+                )
+                if success:
+                    self._emit_log(f"📱 Telegram summary sent ({num_positions} positions)")
+                    if verification_warnings:
+                        self._emit_log(f"⚠️ Included {len(verification_warnings)} verification warning(s)")
+                else:
+                    self._emit_log("⚠️ Telegram summary failed")
+            
+            self._last_summary_time = now
+            self._summary_sent = True
+            
+        except Exception as e:
+            logger.error(f"Position summary error: {e}")
+            self._emit_log(f"⚠️ Summary error: {e}")
 
     # ------------------------------------------------------------------ #
     # STRATEGY CYCLE
     # ------------------------------------------------------------------ #
 
-    def _execute_cycle(self, cfg: BotConfig, strategy: BaseStrategy) -> None:
+    def _execute_cycle(self, cfg: BotConfig, strategy: BaseStrategy,
+                       price_map: dict = None) -> None:
         """Execute one evaluation cycle for a symbol."""
         symbol = cfg.symbol
-        mode   = "DRY" if cfg.dry_run else "LIVE"
 
-        self._emit_log(f"[BOT] Cycle: {symbol} | {cfg.strategy_name} | {cfg.timeframe} | {mode}")
+        self._emit_log(f"[BOT] Cycle: {symbol} | {cfg.strategy_name} | {cfg.timeframe}")
 
-        # Fetch OHLCV data
+        # Check existing position first — use real-time price from batch ticker fetch
+        if symbol in self._positions:
+            pos = self._positions[symbol]
+            current_price = (price_map or {}).get(symbol)
+            if not current_price:
+                # Fallback: individual ticker call
+                try:
+                    tick = self.exchange.fetch_ticker(symbol)
+                    current_price = float(tick.get("last") or tick.get("close") or 0)
+                except Exception:
+                    current_price = 0.0
+            if not current_price:
+                logger.warning(f"_execute_cycle: no price for {symbol}, skipping exit check")
+                return
+            self._emit_log(
+                f"[POS] {symbol} {pos.side.upper()} @ ${pos.entry_price:.4f} | "
+                f"PnL: {'+' if pos.pnl_usd >= 0 else ''}{pos.pnl_usd:.2f} USD"
+            )
+            self._check_exits(cfg, current_price)
+            return
+
+        # No open position — fetch OHLCV for strategy analysis
         df = self.exchange.fetch_ohlcv(symbol, cfg.timeframe, limit=300)
 
         if df is None or df.empty:
@@ -315,20 +692,10 @@ class BotEngine:
             self._emit_log(f"[WARN] Insufficient data for {symbol}: {len(df)} candles (need 50+)")
             return
 
-        # Check existing position first (exit logic)
-        if symbol in self._positions:
-            pos = self._positions[symbol]
-            self._emit_log(
-                f"[POS] {symbol} {pos.side.upper()} @ ${pos.entry_price:.4f} | "
-                f"PnL: {'+' if pos.pnl_usd >= 0 else ''}{pos.pnl_usd:.2f} USD"
-            )
-            self._check_exits(cfg, df)
-            return
-
-        # Check max trades limit
+        # Check global position ceiling
         total_open = len(self._positions)
-        if total_open >= cfg.max_trades:
-            self._emit_log(f"[BOT] Max trades reached ({total_open}/{cfg.max_trades})")
+        if total_open >= self._global_max_positions:
+            self._emit_log(f"[BOT] Global max reached ({total_open}/{self._global_max_positions}) — {symbol} skipped")
             return
 
         # Check cooldown - prevent re-entry immediately after close
@@ -342,6 +709,59 @@ class BotEngine:
             else:
                 # Clear cooldown
                 del self._last_close_time[symbol]
+
+        # CRITICAL: Check if we already have an open position on Gate.io
+        # This prevents re-entering when position exists but isn't in our local state
+        try:
+            if cfg.product_type == "spot":
+                base = symbol.split("/")[0]
+                balance = self.exchange.fetch_balance()
+                base_qty = float((balance.get(base) or {}).get("free", 0) or 0)
+                if base_qty > 0:
+                    # Position exists in wallet but not tracked — recover it with SL/TP from config
+                    try:
+                        tick = self.exchange.fetch_ticker(symbol)
+                        current_price = float(tick.get("last") or tick.get("close") or 0)
+                    except Exception:
+                        current_price = 0.0
+                    if not current_price:
+                        current_price = float(df["close"].iloc[-1])
+                    entry_price = current_price  # best guess without trade history
+                    sl_price = current_price * (1 - cfg.stop_loss_pct / 100)
+                    tp_price = current_price * (1 + cfg.take_profit_pct / 100)
+                    notional = base_qty * entry_price
+                    recovered_pos = Position(
+                        symbol=symbol,
+                        side="buy",
+                        entry_price=entry_price,
+                        qty=base_qty,
+                        peak_price=current_price,
+                        stop_loss_price=sl_price,
+                        take_profit_price=tp_price,
+                        leverage=1,
+                        notional=notional,
+                    )
+                    self._positions[symbol] = recovered_pos
+                    self._emit_log(
+                        f"[RECOVER] {symbol}: Adopted {base_qty} {base} @ ${current_price:.4f} "
+                        f"| SL:${sl_price:.4f} TP:${tp_price:.4f}"
+                    )
+                    self._emit_position_update(recovered_pos, current_price)
+                    self._check_exits(cfg, current_price)
+                    return
+            else:
+                gate_positions = self.exchange.fetch_positions()
+                for gate_pos in gate_positions:
+                    contract = gate_pos.get('contract', '').replace('_', '/')
+                    if contract == symbol:
+                        size = float(gate_pos.get('size', 0) or 0)
+                        entry_price = float(gate_pos.get('entry_price', 0) or 0)
+                        unrealised_pnl = float(gate_pos.get('unrealised_pnl', 0) or 0)
+                        self._emit_log(f"[MONITOR] {symbol}: Already open on Gate.io - Size: {size}, Entry: ${entry_price:.4f}, PnL: ${unrealised_pnl:.4f}")
+                        self._emit_log(f"[MONITOR] {symbol}: Just monitoring - NO NEW ENTRY")
+                        return
+        except Exception as e:
+            logger.debug(f"Error checking Gate.io positions: {e}")
 
         # Get strategy signal
         result     = strategy.signal(df)
@@ -402,28 +822,25 @@ class BotEngine:
         if cfg.product_type != "spot" and cfg.use_leverage:
             self.exchange.set_leverage(symbol, cfg.leverage, cfg.margin_mode)
 
-        # Place order
-        if not cfg.dry_run:
-            params = {
-                "clientOrderId": f"{symbol.replace('/', '')}_{int(time.time())}",
-            }
-            if cfg.product_type != "spot":
-                params["reduceOnly"] = False
-            
-            order = self.exchange.place_order(
-                symbol, action, "market", qty,
-                stop_loss_price=stop_loss_price,
-                take_profit_price=take_profit_price,
-                params=params
-            )
-            
-            if order is None:
-                self._emit_log(f"⚠️ Order placement failed: {symbol}")
-                return
-            
-            order_id = order.get("id")
-        else:
-            order_id = f"DRY-{symbol}-{int(time.time())}"
+        # Place order (LIVE ONLY)
+        params = {
+            "clientOrderId": f"{symbol.replace('/', '')}_{int(time.time())}",
+        }
+        if cfg.product_type != "spot":
+            params["reduceOnly"] = False
+
+        order = self.exchange.place_order(
+            symbol, action, "market", qty,
+            stop_loss_price=stop_loss_price,
+            take_profit_price=take_profit_price,
+            params=params
+        )
+
+        if order is None:
+            self._emit_log(f"⚠️ Order placement failed: {symbol}")
+            return
+
+        order_id = order.get("id")
 
         # Create position
         pos = Position(
@@ -440,15 +857,15 @@ class BotEngine:
             notional=notional,
         )
         self._positions[symbol] = pos
+        self._emit_position_update(pos, current_price)  # Show card immediately with SL/TP
 
         # Log entry
-        tag = "[DRY]" if cfg.dry_run else ""
         lev_str = f" {cfg.leverage}x" if cfg.product_type != "spot" else ""
-        msg = (f"{tag} 🟢 ENTER {action.upper()} {qty:.6f} {symbol}{lev_str} "
+        msg = (f"🟢 ENTER {action.upper()} {qty:.6f} {symbol}{lev_str} "
                f"@ ${current_price:.4f} | Notional: ${notional:.2f} | "
                f"SL: ${stop_loss_price:.4f} TP: ${take_profit_price:.4f} | "
                f"Conf: {confidence:.0%}")
-        
+
         self._emit_log(msg)
         self._emit_trade({
             "type": "entry",
@@ -461,7 +878,6 @@ class BotEngine:
             "stop_loss": stop_loss_price,
             "take_profit": take_profit_price,
             "confidence": confidence,
-            "dry": cfg.dry_run,
         })
         self._notify(f"🟢 Entry: {symbol}", f"{action.upper()} @ ${current_price:.4f}")
 
@@ -469,18 +885,17 @@ class BotEngine:
     # EXIT LOGIC
     # ------------------------------------------------------------------ #
 
-    def _check_exits(self, cfg: BotConfig, df) -> None:
+    def _check_exits(self, cfg: BotConfig, current_price: float) -> None:
         """Check exit conditions for open position."""
         symbol = cfg.symbol
         pos = self._positions.get(symbol)
         if pos is None:
             return
 
-        current_price = float(df["close"].iloc[-1])
         pos.update_pnl(current_price)
 
         # Update GUI with position info
-        self._emit_position_update(pos)
+        self._emit_position_update(pos, current_price)
 
         exit_reason = None
         exit_price = current_price
@@ -512,56 +927,118 @@ class BotEngine:
 
         # Close position if exit triggered
         if exit_reason:
+            # CRITICAL: Verify position still exists on Gate.io before closing
+            try:
+                has_position = False
+                if cfg.product_type == "spot":
+                    base = symbol.split("/")[0]
+                    balance = self.exchange.fetch_balance()
+                    base_qty = float((balance.get(base) or {}).get("free", 0) or 0)
+                    has_position = base_qty > 0
+                else:
+                    gate_positions = self.exchange.fetch_positions()
+                    for gate_pos in gate_positions:
+                        contract = gate_pos.get('contract', '').replace('_', '/')
+                        if contract == symbol:
+                            size = float(gate_pos.get('size', 0) or 0)
+                            if size > 0:
+                                has_position = True
+                                break
+
+                if not has_position:
+                    logger.warning(f"_check_exits: No position for {symbol} on Gate.io - already closed?")
+                    self._emit_log(f"[WARN] {symbol}: No position on Gate.io - removing from local state")
+                    del self._positions[symbol]  # Remove from local state
+                    return
+
+            except Exception as e:
+                logger.error(f"_check_exits: Error checking Gate.io positions: {e}")
+                # Continue with close attempt - might work
+            
             self._close_position(cfg, pos, exit_price, exit_reason)
 
     def _close_position(self, cfg: BotConfig, pos: Position,
-                        exit_price: float, reason: str) -> None:
+                        exit_price: float, reason: str, qty_override: float = None) -> None:
         """Close position and record result."""
+        # For spot: fetch actual free balance — fees are deducted in base token,
+        # so pos.qty is often larger than what we actually hold.
+        if cfg.product_type == "spot" and qty_override is None:
+            base = pos.symbol.split("/")[0]
+            try:
+                balance = self.exchange.fetch_balance()
+                qty = float((balance.get(base) or {}).get("free", 0) or 0)
+                if qty <= 0:
+                    logger.warning(f"_close_position: No {base} free balance — already sold?")
+                    del self._positions[pos.symbol]
+                    return
+            except Exception as e:
+                logger.error(f"_close_position: Could not fetch balance for {base}: {e}")
+                qty = pos.qty  # fall back to recorded qty
+        else:
+            qty = qty_override if qty_override is not None else pos.qty
+
         # Calculate final PnL
         sign = 1 if pos.side == "buy" else -1
         pnl_pct = sign * (exit_price - pos.entry_price) / pos.entry_price * 100.0
         pnl_usd = pnl_pct / 100.0 * pos.notional
 
-        # Update stats
+        # Close on exchange (LIVE ONLY)
+        close_side = "sell" if pos.side == "buy" else "buy"
+
+        params = {
+            "clientOrderId": f"{pos.symbol.replace('/', '')}_close_{int(time.time())}",
+        }
+
+        # Only add reduceOnly for futures
+        if hasattr(cfg, 'product_type') and cfg.product_type != 'spot':
+            params["reduceOnly"] = True
+
+        logger.info(f"[FORCE SELL] Placing market {close_side} order for {qty} {pos.symbol}")
+        result = self.exchange.place_order(pos.symbol, close_side, "market", qty, params=params)
+
+        if not result:
+            logger.error("[FORCE SELL] Order failed! Keeping position open to retry next cycle.")
+            self._emit_log(f"[SELL FAILED] {pos.symbol}: order rejected — will retry next cycle")
+            return  # Do NOT remove position or record stats — sell didn't happen
+
+        logger.info(f"[FORCE SELL] Order placed: {result.get('id', 'N/A')}")
+
+        # Update stats only after confirmed sell
         self._total_pnl += pnl_usd
         if pnl_usd > 0:
             self._win_count += 1
         else:
             self._loss_count += 1
 
-        # Close on exchange (live mode)
-        if not cfg.dry_run:
-            close_side = "sell" if pos.side == "buy" else "buy"
-            
-            # For SPOT: simple market order (no reduceOnly)
-            # For FUTURES: use reduceOnly
-            params = {
-                "clientOrderId": f"{pos.symbol.replace('/', '')}_close_{int(time.time())}",
-            }
-            
-            # Only add reduceOnly for futures
-            if hasattr(cfg, 'product_type') and cfg.product_type != 'spot':
-                params["reduceOnly"] = True
-            
-            logger.info(f"[FORCE SELL] Placing market {close_side} order for {pos.qty} {pos.symbol}")
-            result = self.exchange.place_order(pos.symbol, close_side, "market", pos.qty, params=params)
-            
-            if result:
-                logger.info(f"[FORCE SELL] Order placed: {result.get('id', 'N/A')}")
-            else:
-                logger.error("[FORCE SELL] Order failed!")
-
         # Record close time for cooldown
         self._last_close_time[pos.symbol] = time.time()
-        
+
         # Remove position
         del self._positions[pos.symbol]
 
+        # Fire rescan callback so the auto-bot can fill the open slot
+        if self._rescan_callback:
+            try:
+                self.gui_queue.put_nowait({
+                    "type": "scanner_trigger",
+                    "data": {
+                        "reason": f"{pos.symbol} [{reason}]",
+                        "open_count": len(self._positions),
+                        "global_max": self._global_max_positions,
+                    }
+                })
+            except Exception:
+                pass
+            threading.Thread(
+                target=self._rescan_callback,
+                daemon=True,
+                name="RescanOnClose",
+            ).start()
+
         # Log exit
-        tag = "[DRY]" if cfg.dry_run else ""
         sign_str = "+" if pnl_usd >= 0 else ""
         emoji = "💰" if pnl_usd > 0 else ("💔" if pnl_usd < 0 else "😐")
-        msg = (f"{tag} {emoji} EXIT {pos.symbol} [{reason}] @ ${exit_price:.4f} | "
+        msg = (f"{emoji} EXIT {pos.symbol} [{reason}] @ ${exit_price:.4f} | "
                f"PnL: {sign_str}{pnl_usd:.2f} USD ({sign_str}{pnl_pct:.2f}%)")
 
         self._emit_log(msg)
@@ -575,7 +1052,6 @@ class BotEngine:
             "pnl_usd": pnl_usd,
             "pnl_pct": pnl_pct,
             "reason": reason,
-            "dry": cfg.dry_run,
         })
         # Notify UI position is closed
         try:
@@ -597,18 +1073,6 @@ class BotEngine:
         Returns: (quantity, notional_usd)
         """
         current_price = float(df["close"].iloc[-1])
-        
-        if cfg.dry_run:
-            # Paper trading: use fixed USD or percentage
-            if cfg.use_fixed_usd:
-                notional = cfg.position_size_usd
-            else:
-                # Estimate balance for paper trading
-                estimated_balance = 100.0  # Assume $100 for paper
-                notional = estimated_balance * (cfg.position_size_pct / 100.0)
-            
-            qty = notional / current_price
-            return round(qty, 8), notional
 
         # Live trading: get actual balance
         balance = self.exchange.fetch_unified_balance()
@@ -643,26 +1107,23 @@ class BotEngine:
                 notional = min_cost
             else:
                 return 0.0, 0.0
-        
+
         # Calculate quantity
         qty = notional / current_price
-        
+
         # Ensure minimum amount
         if qty < min_amount:
             self._emit_log(f"⚠️ {cfg.symbol}: Qty {qty} < min {min_amount}")
             return 0.0, 0.0
-        
-        # Apply precision
-        precision = market_info.get("precision_amount", 8)
-        qty = round(qty, int(precision))
-        
-        # Recalculate notional after rounding
+
+        # No rounding - use full precision
+        # Recalculate notional
         notional = qty * current_price
-        
+
         # Apply leverage for futures
         if cfg.product_type != "spot" and cfg.use_leverage:
             notional *= cfg.leverage
-        
+
         return qty, notional
 
     # ------------------------------------------------------------------ #
@@ -681,8 +1142,11 @@ class BotEngine:
         except queue.Full:
             pass
 
-    def _emit_position_update(self, pos: Position) -> None:
+    def _emit_position_update(self, pos: Position, current_price: float = None) -> None:
         try:
+            logger.debug(
+                f"[EMIT] {pos.symbol}: entry={pos.entry_price}, sl={pos.stop_loss_price}, tp={pos.take_profit_price}"
+            )
             self.gui_queue.put_nowait({
                 "type": "position_update",
                 "data": {
@@ -690,7 +1154,7 @@ class BotEngine:
                     "side": pos.side,
                     "qty": pos.qty,
                     "entry": pos.entry_price,
-                    "current": pos.peak_price,
+                    "current": current_price if current_price is not None else pos.entry_price,
                     "pnl_pct": pos.pnl_pct,
                     "pnl_usd": pos.pnl_usd,
                     "leverage": pos.leverage,

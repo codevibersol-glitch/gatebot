@@ -23,7 +23,7 @@ DEFAULT_PAIRS = [
     "BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT",
     "ADA/USDT", "DOGE/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
     "UNI/USDT", "ATOM/USDT", "LTC/USDT", "BCH/USDT", "NEAR/USDT",
-    "PEPE/USDT",
+    "PEPE/USDT", "ALGO/USDT", "AGGON/USDT",
     # Whitelisted Leveraged Tokens
     "BTC3L/USDT", "BTC3S/USDT",   # BTC 3x Long/Short
     "ETH3L/USDT", "ETH3S/USDT",   # ETH 3x Long/Short  (ETH5LUSDT whitelisted too)
@@ -143,3 +143,27 @@ FONT_MONO_S = ("Consolas", 9)
 FONT_MONO_L = ("Consolas", 12)
 FONT_BOLD   = ("Consolas", 10, "bold")
 FONT_TITLE  = ("Consolas", 14, "bold")
+
+# ── Auto Scanner ──────────────────────────────────────────────────────────────
+SCANNER_STRATEGIES   = ["Supertrend", "EMA Ribbon", "MACD", "RSI Oscillator", "Hull MA"]
+SCANNER_TIMEFRAME    = "5m"
+SCANNER_MIN_VOLUME_USD  = 50_000    # 24h USD volume floor to consider a pair
+SCANNER_MIN_VOTES       = 2         # min strategies that must agree (BUY only)
+SCANNER_MIN_CONFIDENCE  = 0.55      # avg confidence of agreeing strategies
+SCANNER_MAX_PICKS       = 3         # max simultaneous positions
+SCANNER_COOLDOWN_SECONDS = 300      # 5-min cooldown per symbol after close
+SCANNER_MAX_PAIRS       = 200       # cap on pairs fetched before volume filter
+SCANNER_PRESCAN_LIMIT   = 30        # top N pairs by activity to run strategies on
+SCANNER_OHLCV_LIMIT     = 200       # candles per pair for strategy computation
+
+# Composite score weights
+SCANNER_W_CONSENSUS  = 0.40
+SCANNER_W_CONFIDENCE = 0.35
+SCANNER_W_MOMENTUM   = 0.15
+SCANNER_W_VOLUME     = 0.10
+
+# Auto-bot defaults
+AUTO_DEFAULT_AMOUNT_USD   = 5.0
+AUTO_DEFAULT_SL_PCT       = 2.0
+AUTO_DEFAULT_TP_PCT       = 1.5
+AUTO_DEFAULT_TRAILING_PCT = 1.5

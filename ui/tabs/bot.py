@@ -1,713 +1,1113 @@
 """
 gatebot/ui/tabs/bot.py
-Retro terminal — simplified single-pair bot control + smart AI suggestions.
+Automated multi-pair scanner + trader UI.
+Set-it-and-forget-it: scans all pairs, picks top 3, auto-trades, rescans on close.
 """
 
 import queue
 import threading
+import time
 import logging
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 
 from gatebot.exchange.wrapper import ExchangeWrapper
 from gatebot.trading.engine import BotEngine, BotConfig
+from gatebot.trading.scanner import AutoScanner, ScanResult
 from gatebot.ui.style import (
     BG, BG_PANEL, BG_INPUT, GREEN_HI, GREEN_MID, GREEN_DIM,
-    RED_HI, YELLOW_HI, WHITE_DIM, FONT_BODY, FONT_SMALL, FONT_MONO,
+    RED_HI, YELLOW_HI, WHITE_DIM, FONT_SMALL, FONT_MONO,
 )
-from gatebot.config import DEFAULT_PAIRS, TIMEFRAMES, STRATEGIES
+from gatebot import config
 from gatebot.state import AppState
-
-SPOT_PAIRS = DEFAULT_PAIRS   # all pairs including leveraged tokens (3L/3S/5L/5S)
 
 logger = logging.getLogger("gatebot.bot_tab")
 
+_SCAN_ANIM = ["░▒▓█▓▒░", "▒▓█▓▒░▒", "▓█▓▒░▒▓", "█▓▒░▒▓█", "▓▒░▒▓█▓"]
+_SCAN_ANIM_IDX = 0
+
 
 class BotTab:
-    """Single-pair bot configuration, smart suggestions, and control."""
+    """
+    Automated bot tab:
+    [A] Config row (amount, SL, TP, min-volume) + control buttons
+    [B] Scan results treeview (ranked pairs)
+    [C] Status bar (positions N/3, uptime, session PnL, stats)
+    [D] Open positions — 3 side-by-side live cards
+    [E] Trade history treeview (last 50 closed trades)
+    """
 
-    def __init__(self, parent: ttk.Notebook, exchange: ExchangeWrapper, gui_queue: queue.Queue, app_state: AppState = None) -> None:
+    def __init__(
+        self,
+        parent: ttk.Notebook,
+        exchange: ExchangeWrapper,
+        gui_queue: queue.Queue,
+        app_state: AppState = None,
+    ) -> None:
         self.exchange = exchange
         self.gui_queue = gui_queue
         self.app_state = app_state
         self.frame = ttk.Frame(parent)
-        self._engine: BotEngine = None
-        self._suggest_data: dict = {}   # latest suggestion from market analysis
-        
-        # Register for pair change notifications
-        if app_state:
-            app_state.on_pair_change(self._on_pair_changed_external)
-        
-        self._build()
 
-    # ------------------------------------------------------------------ #
-    # BUILD UI
-    # ------------------------------------------------------------------ #
+        # Engine + scanner
+        self._engine: BotEngine = None
+        self._scanner: AutoScanner = None
+        self._last_scan: ScanResult = None
+        self._is_running: bool = False
+        self._scanning: bool = False
+        self._scan_lock = threading.Lock()
+        self._price_stop: threading.Event = threading.Event()
+
+        # Slot management: 3 fixed slots, each holds one position
+        self._slot_symbols: list = [None, None, None]  # symbol or None per slot
+        self._slot_data: list = [{}, {}, {}]           # position data per slot
+
+        # Stats
+        self._start_time: float = None
+        self._session_pnl: float = 0.0
+        self._win_count: int = 0
+        self._loss_count: int = 0
+
+        # Trade history (last 50)
+        self._trade_history: list = []
+
+        self._build()
+        self._start_clock()
+        self._start_scan_anim()
+
+    # ================================================================== #
+    # BUILD
+    # ================================================================== #
 
     def _build(self) -> None:
         outer = tk.Frame(self.frame, bg=BG)
-        outer.pack(fill="both", expand=True, padx=20, pady=12)
+        outer.pack(fill="both", expand=True, padx=12, pady=8)
 
-        # ── Smart Suggestions ─────────────────────────────────────────
-        self._build_suggest_panel(outer)
+        self._build_config_row(outer)
+        self._build_scan_results(outer)
+        self._build_status_bar(outer)
+        self._build_position_cards(outer)
+        self._build_trade_history(outer)
 
-        # ── Section header ────────────────────────────────────────────
+    # ── [A] Config row ────────────────────────────────────────────────────
+
+    def _build_config_row(self, parent: tk.Frame) -> None:
         tk.Label(
-            outer, text="━━━━━━━━━━  BOT CONFIGURATION  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold")
-        ).pack(pady=(10, 8))
+            parent,
+            text="━━━━━━━━━━  AUTO SCANNER & TRADER  ━━━━━━━━━━",
+            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
+        ).pack(pady=(0, 6))
 
-        # ── Config panel ──────────────────────────────────────────────
-        cfg_frame = tk.Frame(outer, bg=BG_PANEL,
+        cfg_frame = tk.Frame(parent, bg=BG_PANEL,
                              highlightbackground=GREEN_DIM, highlightthickness=1)
-        cfg_frame.pack(fill="x", pady=(0, 10))
+        cfg_frame.pack(fill="x", pady=(0, 6))
 
-        self._add_field(cfg_frame, "PAIR:",        self._build_pair_row)
-        self._add_field(cfg_frame, "STRATEGY:",    self._build_strategy_row)
-        self._add_field(cfg_frame, "TIMEFRAME:",   self._build_timeframe_row)
-        self._add_field(cfg_frame, "AMOUNT (USD):", self._build_amount_row)
-        self._add_field(cfg_frame, "STOP LOSS %:", self._build_sl_row)
-        self._add_field(cfg_frame, "TAKE PROFIT %:", self._build_tp_row)
-        self._add_field(cfg_frame, "DRY RUN:",     self._build_dryrun_row)
+        row1 = tk.Frame(cfg_frame, bg=BG_PANEL)
+        row1.pack(fill="x", padx=10, pady=8)
 
-        # ── Start / Stop buttons ──────────────────────────────────────
-        btn_row = tk.Frame(outer, bg=BG)
-        btn_row.pack(pady=8)
+        def _lbl(parent, text):
+            tk.Label(parent, text=text, fg=GREEN_MID, bg=BG_PANEL,
+                     font=("Courier", 9)).pack(side="left", padx=(14, 2))
+
+        def _entry(parent, default, width=8):
+            e = tk.Entry(parent, width=width, bg=BG_INPUT, fg=GREEN_HI,
+                         insertbackground=GREEN_HI, font=FONT_MONO,
+                         relief="flat", highlightbackground=GREEN_DIM,
+                         highlightthickness=1)
+            e.insert(0, default)
+            e.pack(side="left", padx=(0, 6))
+            return e
+
+        _lbl(row1, "AMOUNT $")
+        self._amount_entry = _entry(row1, str(config.AUTO_DEFAULT_AMOUNT_USD), width=7)
+
+        _lbl(row1, "STOP LOSS %")
+        self._sl_entry = _entry(row1, str(config.AUTO_DEFAULT_SL_PCT), width=6)
+
+        _lbl(row1, "TAKE PROFIT %")
+        self._tp_entry = _entry(row1, str(config.AUTO_DEFAULT_TP_PCT), width=6)
+
+        _lbl(row1, "MIN VOL 24H $")
+        self._minvol_var = tk.StringVar(value="50k")
+        vol_options = ["10k", "50k", "100k", "500k", "1M"]
+        vol_map = {"10k": 10_000, "50k": 50_000, "100k": 100_000, "500k": 500_000, "1M": 1_000_000}
+        self._vol_map = vol_map
+        vol_cb = ttk.Combobox(row1, textvariable=self._minvol_var,
+                              values=vol_options, width=6, state="readonly",
+                              font=FONT_MONO)
+        vol_cb.pack(side="left", padx=(0, 6))
+
+        _lbl(row1, "MAX POSITIONS")
+        self._maxpos_lbl = tk.Label(row1, text="3", fg=WHITE_DIM, bg=BG_PANEL,
+                                    font=("Courier", 10, "bold"))
+        self._maxpos_lbl.pack(side="left", padx=(0, 14))
+
+        # Buttons
+        row2 = tk.Frame(cfg_frame, bg=BG_PANEL)
+        row2.pack(fill="x", padx=10, pady=(0, 8))
 
         self._start_btn = tk.Button(
-            btn_row, text="[ ▶  START BOT ]",
+            row2, text="[ ▶  START AUTO BOT ]",
             fg=GREEN_HI, bg=BG_PANEL,
             activebackground=GREEN_DIM, activeforeground=GREEN_HI,
             font=("Courier", 12, "bold"), relief="flat", bd=1,
             highlightbackground=GREEN_MID, highlightthickness=1,
-            padx=16, pady=8, command=self.start_bot,
+            padx=14, pady=6, command=self.start_bot,
         )
-        self._start_btn.pack(side="left", padx=10)
+        self._start_btn.pack(side="left", padx=(0, 8))
 
         self._stop_btn = tk.Button(
-            btn_row, text="[ ■  STOP BOT ]",
+            row2, text="[ ■  STOP BOT ]",
             fg=RED_HI, bg=BG_PANEL,
             activebackground="#1a0000", activeforeground=RED_HI,
             font=("Courier", 12, "bold"), relief="flat", bd=1,
             highlightbackground="#550000", highlightthickness=1,
-            padx=16, pady=8, command=self.stop_bot, state="disabled",
+            padx=14, pady=6, command=self.stop_bot, state="disabled",
         )
-        self._stop_btn.pack(side="left", padx=10)
+        self._stop_btn.pack(side="left", padx=(0, 8))
 
-        # ── Bot status ────────────────────────────────────────────────
-        self._bot_status_lbl = tk.Label(
-            outer, text="■ BOT IDLE",
-            fg=GREEN_DIM, bg=BG, font=("Courier", 11, "bold")
+        self._rescan_btn = tk.Button(
+            row2, text="[ ↺  FORCE RESCAN ]",
+            fg=YELLOW_HI, bg=BG_PANEL,
+            activebackground="#1a1400", activeforeground=YELLOW_HI,
+            font=("Courier", 11, "bold"), relief="flat", bd=1,
+            highlightbackground="#555500", highlightthickness=1,
+            padx=12, pady=6, command=self._force_rescan, state="disabled",
         )
-        self._bot_status_lbl.pack(pady=4)
+        self._rescan_btn.pack(side="left", padx=(0, 8))
 
-        # ── Active position panel ─────────────────────────────────────
+    # ── [B] Scan results treeview ─────────────────────────────────────────
+
+    def _build_scan_results(self, parent: tk.Frame) -> None:
         tk.Label(
-            outer, text="━━━━━━━━━━  ACTIVE POSITION  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold")
-        ).pack(pady=(10, 6))
+            parent,
+            text="━━━━━━━━━━  SCAN RESULTS  ━━━━━━━━━━",
+            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
+        ).pack(pady=(8, 4))
 
-        pos_frame = tk.Frame(outer, bg=BG_PANEL,
-                             highlightbackground=GREEN_DIM, highlightthickness=1)
-        pos_frame.pack(fill="x")
+        # ── Live scanning progress row ────────────────────────────────────
+        prog_frame = tk.Frame(parent, bg=BG_PANEL,
+                              highlightbackground=GREEN_DIM, highlightthickness=1)
+        prog_frame.pack(fill="x", pady=(0, 4))
 
-        # Position data grid (left side)
-        pos_info = tk.Frame(pos_frame, bg=BG_PANEL)
-        pos_info.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+        prog_inner = tk.Frame(prog_frame, bg=BG_PANEL)
+        prog_inner.pack(fill="x", padx=10, pady=6)
 
-        self._pos_lbl = tk.Label(
-            pos_info, text="  NO ACTIVE POSITION",
-            fg=GREEN_DIM, bg=BG_PANEL, font=FONT_MONO,
-            justify="left", anchor="w"
+        # Phase label (IDLE / SCANNING / COMPLETE)
+        self._scan_phase_lbl = tk.Label(
+            prog_inner, text="■ IDLE",
+            fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 10, "bold"), width=12, anchor="w",
         )
-        self._pos_lbl.pack(fill="x")
+        self._scan_phase_lbl.pack(side="left")
 
-        # Stats row: current price | PnL | SL | TP
-        stats_row = tk.Frame(pos_info, bg=BG_PANEL)
-        stats_row.pack(fill="x", pady=(4, 0))
+        # Progress bar
+        self._scan_progress = ttk.Progressbar(
+            prog_inner, orient="horizontal", mode="determinate", length=260,
+        )
+        self._scan_progress.pack(side="left", padx=(8, 8))
 
-        def _pos_stat(parent, label, color=WHITE_DIM):
-            f = tk.Frame(parent, bg=BG_PANEL)
-            f.pack(side="left", padx=(0, 18))
-            tk.Label(f, text=label, fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 8)).pack()
-            lbl = tk.Label(f, text="--", fg=color, bg=BG_PANEL, font=("Courier", 10, "bold"))
-            lbl.pack()
-            return lbl
+        # Pair counter
+        self._scan_count_lbl = tk.Label(
+            prog_inner, text="0 / 0",
+            fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9), width=8, anchor="w",
+        )
+        self._scan_count_lbl.pack(side="left")
 
-        self._pos_cur_lbl  = _pos_stat(stats_row, "CURRENT")
-        self._pos_pnl_lbl  = _pos_stat(stats_row, "P&L")
-        self._pos_pnlp_lbl = _pos_stat(stats_row, "P&L %")
-        self._pos_sl_lbl   = _pos_stat(stats_row, "STOP LOSS",   RED_HI)
-        self._pos_tp_lbl   = _pos_stat(stats_row, "TAKE PROFIT", GREEN_HI)
+        # Currently scanning symbol
+        self._scan_current_lbl = tk.Label(
+            prog_inner, text="",
+            fg=YELLOW_HI, bg=BG_PANEL, font=("Courier", 9), anchor="w",
+        )
+        self._scan_current_lbl.pack(side="left", padx=(10, 0))
+
+        # ── Results treeview ──────────────────────────────────────────────
+        scan_frame = tk.Frame(parent, bg=BG_PANEL,
+                              highlightbackground=GREEN_DIM, highlightthickness=1)
+        scan_frame.pack(fill="x", pady=(0, 6))
+
+        cols = ("#", "PAIR", "SCORE", "VOTES", "CONF%", "VOL 24H", "STATUS")
+        self._scan_tree = ttk.Treeview(
+            scan_frame, columns=cols, show="headings", height=6,
+        )
+        widths = [30, 120, 70, 70, 70, 110, 120]
+        for col, w in zip(cols, widths):
+            self._scan_tree.heading(col, text=col, anchor="center")
+            self._scan_tree.column(col, width=w, anchor="center", stretch=False)
+
+        self._scan_tree.tag_configure("selected",  foreground=GREEN_HI,  background="#001a00")
+        self._scan_tree.tag_configure("available", foreground=GREEN_DIM,  background=BG_PANEL)
+        self._scan_tree.tag_configure("scanning",  foreground=YELLOW_HI, background="#1a1400")
+
+        sb = ttk.Scrollbar(scan_frame, orient="vertical", command=self._scan_tree.yview)
+        self._scan_tree.configure(yscrollcommand=sb.set)
+        self._scan_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        # Summary line below table
+        self._scan_status_lbl = tk.Label(
+            parent,
+            text="Waiting to start...",
+            fg=GREEN_DIM, bg=BG, font=("Courier", 9),
+        )
+        self._scan_status_lbl.pack(pady=(0, 2))
+
+        # Row counter for live insertion
+        self._scan_live_rows: dict = {}   # symbol -> iid in treeview
+        self._scan_live_count: int = 0
+
+    # ── [C] Status bar ────────────────────────────────────────────────────
+
+    def _build_status_bar(self, parent: tk.Frame) -> None:
+        tk.Label(
+            parent,
+            text="━━━━━━━━━━  BOT STATUS  ━━━━━━━━━━",
+            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
+        ).pack(pady=(6, 4))
+
+        bar = tk.Frame(parent, bg=BG_PANEL,
+                       highlightbackground=GREEN_DIM, highlightthickness=1)
+        bar.pack(fill="x", pady=(0, 6))
+
+        row = tk.Frame(bar, bg=BG_PANEL)
+        row.pack(fill="x", padx=10, pady=6)
+
+        self._bot_status_lbl = tk.Label(
+            row, text="■ BOT IDLE",
+            fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 11, "bold"),
+        )
+        self._bot_status_lbl.pack(side="left", padx=(0, 20))
+
+        self._pos_count_lbl = tk.Label(
+            row, text="Positions: 0/3",
+            fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO,
+        )
+        self._pos_count_lbl.pack(side="left", padx=(0, 20))
+
+        self._uptime_lbl = tk.Label(
+            row, text="Uptime: --:--:--",
+            fg=GREEN_DIM, bg=BG_PANEL, font=FONT_MONO,
+        )
+        self._uptime_lbl.pack(side="left", padx=(0, 20))
+
+        row2 = tk.Frame(bar, bg=BG_PANEL)
+        row2.pack(fill="x", padx=10, pady=(0, 6))
+
+        self._pnl_lbl = tk.Label(
+            row2, text="Session PnL: $0.00",
+            fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO,
+        )
+        self._pnl_lbl.pack(side="left", padx=(0, 20))
+
+        self._wins_lbl = tk.Label(
+            row2, text="Wins: 0  Losses: 0  Win Rate: --%",
+            fg=GREEN_DIM, bg=BG_PANEL, font=FONT_MONO,
+        )
+        self._wins_lbl.pack(side="left")
+
+    # ── [D] Position cards ────────────────────────────────────────────────
+
+    def _build_position_cards(self, parent: tk.Frame) -> None:
+        tk.Label(
+            parent,
+            text="━━━━━━━━━━  OPEN POSITIONS (0/3)  ━━━━━━━━━━",
+            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
+        ).pack(pady=(6, 4))
+        self._pos_section_lbl = parent.winfo_children()[-1]
+
+        cards_row = tk.Frame(parent, bg=BG)
+        cards_row.pack(fill="x", pady=(0, 6))
+
+        self._card_frames: list[dict] = []
+        for i in range(3):
+            card = tk.Frame(
+                cards_row, bg=BG_PANEL,
+                highlightbackground=GREEN_DIM, highlightthickness=1,
+                width=310, height=170,
+            )
+            card.pack(side="left", expand=True, fill="both", padx=(0 if i == 0 else 6, 0))
+            card.pack_propagate(False)
+            widgets = self._build_card(card, i)
+            self._card_frames.append(widgets)
+
+    def _build_card(self, parent: tk.Frame, slot_idx: int) -> dict:
+        """Build a single position card. Returns dict of widget references."""
+        w = {}
+
+        # Header: SLOT N label + pair name
+        hdr = tk.Frame(parent, bg=BG_PANEL)
+        hdr.pack(fill="x", padx=8, pady=(6, 0))
+        w["slot_lbl"] = tk.Label(
+            hdr, text=f"SLOT {slot_idx + 1}", fg=GREEN_DIM, bg=BG_PANEL,
+            font=("Courier", 8),
+        )
+        w["slot_lbl"].pack(side="left")
+        w["pair_lbl"] = tk.Label(
+            hdr, text="EMPTY", fg=GREEN_DIM, bg=BG_PANEL,
+            font=("Courier", 11, "bold"),
+        )
+        w["pair_lbl"].pack(side="right")
+
+        # Side badge
+        w["side_lbl"] = tk.Label(
+            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
+        )
+        w["side_lbl"].pack(fill="x", padx=8)
+
+        # Price row
+        pr = tk.Frame(parent, bg=BG_PANEL)
+        pr.pack(fill="x", padx=8, pady=(2, 0))
+        tk.Label(pr, text="Entry:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
+        w["entry_lbl"] = tk.Label(pr, text="—", fg=WHITE_DIM, bg=BG_PANEL, font=FONT_MONO)
+        w["entry_lbl"].pack(side="left", padx=(4, 14))
+        tk.Label(pr, text="Now:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
+        w["current_lbl"] = tk.Label(pr, text="—", fg=WHITE_DIM, bg=BG_PANEL, font=FONT_MONO)
+        w["current_lbl"].pack(side="left", padx=(4, 0))
+
+        # PnL row
+        pnl_r = tk.Frame(parent, bg=BG_PANEL)
+        pnl_r.pack(fill="x", padx=8, pady=(2, 0))
+        tk.Label(pnl_r, text="P&L:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
+        w["pnl_lbl"] = tk.Label(pnl_r, text="—", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 10, "bold"))
+        w["pnl_lbl"].pack(side="left", padx=(4, 0))
 
         # PnL bar
-        self._pnl_bar_lbl = tk.Label(
-            pos_info, text="", fg=GREEN_DIM, bg=BG_PANEL,
-            font=("Courier", 8), anchor="w"
+        w["bar_lbl"] = tk.Label(
+            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
         )
-        self._pnl_bar_lbl.pack(fill="x", pady=(3, 0))
+        w["bar_lbl"].pack(fill="x", padx=8, pady=(1, 0))
 
-        # Force sell button (right side)
-        self._force_sell_btn = tk.Button(
-            pos_frame, text="[ ✕ FORCE\n    SELL ]",
-            fg=RED_HI, bg="#1a0000",
-            activebackground="#330000", activeforeground=RED_HI,
-            font=("Courier", 10, "bold"), relief="flat", bd=1,
-            highlightbackground="#550000", highlightthickness=1,
-            padx=10, pady=6, command=self._force_sell,
+        # SL / TP row
+        sltp = tk.Frame(parent, bg=BG_PANEL)
+        sltp.pack(fill="x", padx=8, pady=(1, 0))
+        tk.Label(sltp, text="SL:", fg=RED_HI, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
+        w["sl_lbl"] = tk.Label(sltp, text="—", fg=RED_HI, bg=BG_PANEL, font=FONT_MONO)
+        w["sl_lbl"].pack(side="left", padx=(2, 12))
+        tk.Label(sltp, text="TP:", fg=GREEN_MID, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
+        w["tp_lbl"] = tk.Label(sltp, text="—", fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO)
+        w["tp_lbl"].pack(side="left", padx=(2, 0))
+
+        # Scanning animation label (shown when slot is empty but bot running)
+        w["anim_lbl"] = tk.Label(
+            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
+        )
+        w["anim_lbl"].pack(fill="x", padx=8, pady=(2, 0))
+
+        # Force sell button
+        w["sell_btn"] = tk.Button(
+            parent, text="[ ✕  FORCE SELL ]",
+            fg=RED_HI, bg=BG_PANEL,
+            activebackground="#1a0000", activeforeground=RED_HI,
+            font=("Courier", 9, "bold"), relief="flat", bd=1,
+            highlightbackground="#330000", highlightthickness=1,
+            padx=8, pady=3,
+            command=lambda idx=slot_idx: self._force_sell_slot(idx),
             state="disabled",
         )
-        self._force_sell_btn.pack(side="right", padx=10, pady=8)
+        w["sell_btn"].pack(pady=(4, 6))
 
-        # Internal position state for WebSocket-driven updates
-        self._pos_data: dict = {}
+        return w
 
-    # ------------------------------------------------------------------ #
-    # SMART SUGGESTIONS PANEL
-    # ------------------------------------------------------------------ #
+    # ── [E] Trade history ─────────────────────────────────────────────────
 
-    def _build_suggest_panel(self, parent: tk.Frame) -> None:
+    def _build_trade_history(self, parent: tk.Frame) -> None:
         tk.Label(
-            parent, text="━━━━━━━━━━  SMART SUGGESTIONS  ━━━━━━━━━━",
-            fg=YELLOW_HI, bg=BG, font=("Courier", 10, "bold")
-        ).pack(pady=(0, 6))
+            parent,
+            text="━━━━━━━━━━  TRADE HISTORY  ━━━━━━━━━━",
+            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
+        ).pack(pady=(6, 4))
 
-        sug_frame = tk.Frame(parent, bg=BG_PANEL,
-                             highlightbackground=YELLOW_HI, highlightthickness=1)
-        sug_frame.pack(fill="x", pady=(0, 4))
+        hist_frame = tk.Frame(parent, bg=BG_PANEL,
+                              highlightbackground=GREEN_DIM, highlightthickness=1)
+        hist_frame.pack(fill="both", expand=True, pady=(0, 4))
 
-        # Inner layout: two columns
-        left  = tk.Frame(sug_frame, bg=BG_PANEL)
-        right = tk.Frame(sug_frame, bg=BG_PANEL)
-        left.pack(side="left", fill="both", expand=True, padx=12, pady=8)
-        right.pack(side="right", padx=12, pady=8)
-
-        # Strategy suggestion
-        row1 = tk.Frame(left, bg=BG_PANEL)
-        row1.pack(fill="x", pady=2)
-        tk.Label(row1, text="BEST STRATEGY:", fg=GREEN_DIM, bg=BG_PANEL,
-                 font=FONT_SMALL, width=16, anchor="w").pack(side="left")
-        self._sug_strategy = tk.Label(row1, text="—  (waiting for data)",
-                                      fg=YELLOW_HI, bg=BG_PANEL, font=FONT_MONO)
-        self._sug_strategy.pack(side="left")
-
-        # Suggested SL
-        row2 = tk.Frame(left, bg=BG_PANEL)
-        row2.pack(fill="x", pady=2)
-        tk.Label(row2, text="SUGGESTED SL:", fg=GREEN_DIM, bg=BG_PANEL,
-                 font=FONT_SMALL, width=16, anchor="w").pack(side="left")
-        self._sug_sl = tk.Label(row2, text="—", fg=RED_HI, bg=BG_PANEL, font=FONT_MONO)
-        self._sug_sl.pack(side="left")
-
-        # Suggested TP
-        row3 = tk.Frame(left, bg=BG_PANEL)
-        row3.pack(fill="x", pady=2)
-        tk.Label(row3, text="SUGGESTED TP:", fg=GREEN_DIM, bg=BG_PANEL,
-                 font=FONT_SMALL, width=16, anchor="w").pack(side="left")
-        self._sug_tp = tk.Label(row3, text="—", fg=GREEN_HI, bg=BG_PANEL, font=FONT_MONO)
-        self._sug_tp.pack(side="left")
-
-        # Trend / market condition
-        row4 = tk.Frame(left, bg=BG_PANEL)
-        row4.pack(fill="x", pady=2)
-        tk.Label(row4, text="MARKET:", fg=GREEN_DIM, bg=BG_PANEL,
-                 font=FONT_SMALL, width=16, anchor="w").pack(side="left")
-        self._sug_market = tk.Label(row4, text="—", fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO)
-        self._sug_market.pack(side="left")
-
-        # Apply button
-        self._apply_btn = tk.Button(
-            right, text="[ ↓ APPLY ]",
-            fg=YELLOW_HI, bg=BG_PANEL,
-            activebackground=GREEN_DIM, activeforeground=YELLOW_HI,
-            font=("Courier", 10, "bold"), relief="flat", bd=1,
-            highlightbackground=YELLOW_HI, highlightthickness=1,
-            padx=10, pady=6, command=self._apply_suggestion,
-            state="disabled",
+        cols = ("TIME", "PAIR", "SIDE", "ENTRY", "EXIT", "PnL $", "PnL %", "REASON")
+        self._hist_tree = ttk.Treeview(
+            hist_frame, columns=cols, show="headings", height=5,
         )
-        self._apply_btn.pack()
+        widths = [90, 110, 50, 100, 100, 80, 75, 110]
+        for col, w in zip(cols, widths):
+            self._hist_tree.heading(col, text=col, anchor="center")
+            self._hist_tree.column(col, width=w, anchor="center", stretch=False)
 
-    # ------------------------------------------------------------------ #
-    # FIELD BUILDERS
-    # ------------------------------------------------------------------ #
+        self._hist_tree.tag_configure("win", foreground=GREEN_HI)
+        self._hist_tree.tag_configure("loss", foreground=RED_HI)
+        self._hist_tree.tag_configure("flat", foreground=YELLOW_HI)
 
-    def _add_field(self, parent: tk.Frame, label: str, builder_fn) -> None:
-        row = tk.Frame(parent, bg=BG_PANEL)
-        row.pack(fill="x", padx=12, pady=4)
-        tk.Label(
-            row, text=label, fg=GREEN_MID, bg=BG_PANEL,
-            font=FONT_SMALL, width=16, anchor="w"
-        ).pack(side="left")
-        builder_fn(row)
+        hsb = ttk.Scrollbar(hist_frame, orient="horizontal", command=self._hist_tree.xview)
+        vsb = ttk.Scrollbar(hist_frame, orient="vertical", command=self._hist_tree.yview)
+        self._hist_tree.configure(xscrollcommand=hsb.set, yscrollcommand=vsb.set)
+        self._hist_tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        hsb.pack(side="bottom", fill="x")
 
-    def _build_pair_row(self, parent: tk.Frame) -> None:
-        # Initialize from app_state if available
-        initial_pair = self.app_state.current_pair if self.app_state else "BTC/USDT"
-        self._pair_var = tk.StringVar(value=initial_pair)
-        
-        pair_cb = ttk.Combobox(
-            parent, textvariable=self._pair_var,
-            values=SPOT_PAIRS, state="readonly", width=18
-        )
-        pair_cb.pack(side="left")
-        pair_cb.bind("<<ComboboxSelected>>", self._on_pair_change)
-    
-    def _on_pair_change(self, event=None):
-        """Sync pair change with app_state."""
-        new_pair = self._pair_var.get()
-        if self.app_state:
-            self.app_state.current_pair = new_pair
-    
-    def _on_pair_changed_external(self, pair: str):
-        """Called when pair changes from another tab."""
-        if self._pair_var and self._pair_var.get() != pair:
-            self._pair_var.set(pair)
-
-    def _build_strategy_row(self, parent: tk.Frame) -> None:
-        self._strategy_var = tk.StringVar(value="Supertrend")
-        ttk.Combobox(
-            parent, textvariable=self._strategy_var,
-            values=STRATEGIES, state="readonly", width=20
-        ).pack(side="left")
-        self._strategy_hint = tk.Label(parent, text="  ★ Supertrend best for crypto trends",
-                 fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL)
-        self._strategy_hint.pack(side="left")
-
-    def _build_timeframe_row(self, parent: tk.Frame) -> None:
-        self._tf_var = tk.StringVar(value="5m")
-        ttk.Combobox(
-            parent, textvariable=self._tf_var,
-            values=TIMEFRAMES, state="readonly", width=8
-        ).pack(side="left")
-
-    def _build_amount_row(self, parent: tk.Frame) -> None:
-        self._amount_var = tk.StringVar(value="5.0")
-        tk.Entry(
-            parent, textvariable=self._amount_var, width=10,
-            bg=BG_INPUT, fg=GREEN_HI, insertbackground=GREEN_HI,
-            font=FONT_MONO, relief="flat", bd=1,
-            highlightbackground=GREEN_DIM, highlightcolor=GREEN_MID, highlightthickness=1
-        ).pack(side="left")
-        tk.Label(parent, text="  USD per trade", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-
-    def _build_sl_row(self, parent: tk.Frame) -> None:
-        self._sl_var = tk.StringVar(value="2.0")
-        tk.Entry(
-            parent, textvariable=self._sl_var, width=8,
-            bg=BG_INPUT, fg=RED_HI, insertbackground=RED_HI,
-            font=FONT_MONO, relief="flat", bd=1,
-            highlightbackground=GREEN_DIM, highlightcolor=GREEN_MID, highlightthickness=1
-        ).pack(side="left")
-        tk.Label(parent, text="  %  (e.g. 2.0)", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-
-    def _build_tp_row(self, parent: tk.Frame) -> None:
-        self._tp_var = tk.StringVar(value="4.0")
-        tk.Entry(
-            parent, textvariable=self._tp_var, width=8,
-            bg=BG_INPUT, fg=GREEN_HI, insertbackground=GREEN_HI,
-            font=FONT_MONO, relief="flat", bd=1,
-            highlightbackground=GREEN_DIM, highlightcolor=GREEN_MID, highlightthickness=1
-        ).pack(side="left")
-        tk.Label(parent, text="  %  (e.g. 4.0)", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-
-    def _build_dryrun_row(self, parent: tk.Frame) -> None:
-        self._dryrun_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            parent, text="Paper trading (no real orders)", variable=self._dryrun_var,
-            fg=GREEN_HI, bg=BG_PANEL, selectcolor=BG_INPUT,
-            activebackground=BG_PANEL, activeforeground=GREEN_HI, font=FONT_BODY,
-        ).pack(side="left")
-
-    # ------------------------------------------------------------------ #
-    # SMART SUGGESTIONS LOGIC
-    # ------------------------------------------------------------------ #
-
-    def on_market_update(self, data: dict) -> None:
-        """
-        Receives full market_update from app.py dispatcher.
-        Computes the best strategy + ATR-based SL/TP and updates the suggestion panel.
-        Uses real OHLCV data and real strategy signals — no mock data.
-        """
-        signals        = data.get("signals", {})         # {name: "buy"/"sell"/None}
-        signal_details = data.get("signal_details", {})  # {name: {action, atr_stop, confidence}}
-        ticker         = data.get("ticker", {})
-        ohlcv          = data.get("ohlcv")
-
-        if not signals or not signal_details:
-            return
-
-        current_price = ticker.get("last", 0) or 0
-
-        # Count buy/sell votes with confidence weighting
-        buy_cands  = []   # (confidence, name, atr_stop)
-        sell_cands = []
-
-        for name, detail in signal_details.items():
-            action = detail.get("action")
-            conf   = detail.get("confidence", 0.5) or 0.5
-            atr    = detail.get("atr_stop")
-            if action == "buy":
-                buy_cands.append((conf, name, atr))
-            elif action == "sell":
-                sell_cands.append((conf, name, atr))
-
-        n_buy  = len(buy_cands)
-        n_sell = len(sell_cands)
-        total  = len(signals)
-
-        # Determine dominant direction
-        if n_buy == 0 and n_sell == 0:
-            self._sug_strategy.config(text="— No clear signal yet", fg=GREEN_DIM)
-            self._sug_sl.config(text="—")
-            self._sug_tp.config(text="—")
-            self._sug_market.config(text="WAIT — no consensus", fg=GREEN_DIM)
-            return
-
-        if n_buy >= n_sell:
-            direction = "BUY"
-            cands = sorted(buy_cands, reverse=True)    # highest confidence first
-            dir_color = GREEN_HI
-        else:
-            direction = "SELL"
-            cands = sorted(sell_cands, reverse=True)
-            dir_color = RED_HI
-
-        # Best strategy = highest confidence in the dominant direction
-        best_conf, best_name, best_atr = cands[0]
-        agreement_pct = int(max(n_buy, n_sell) / total * 100)
-
-        # ATR-based SL/TP — prefer best strategy's ATR, fallback to average
-        atrs = [a for _, _, a in cands if a and a > 0]
-        if not atrs and ohlcv is not None and not ohlcv.empty and current_price > 0:
-            # Compute ATR directly from OHLCV if strategies didn't return one
-            try:
-                from gatebot import indicators as ind
-                atr_series = ind.atr(ohlcv["high"], ohlcv["low"], ohlcv["close"], 14)
-                atrs = [float(atr_series.iloc[-1])]
-            except Exception:
-                pass
-
-        sl_pct = tp_pct = None
-        if atrs and current_price > 0:
-            avg_atr = sum(atrs) / len(atrs)
-            # SL = 1.5× ATR as % of price, TP = 3× ATR (1:2 R/R)
-            sl_pct = round(avg_atr * 1.5 / current_price * 100, 2)
-            tp_pct = round(avg_atr * 3.0 / current_price * 100, 2)
-            # Clamp to sensible range
-            sl_pct = max(0.5, min(sl_pct, 8.0))
-            tp_pct = max(1.0, min(tp_pct, 20.0))
-
-        # Market condition description
-        if agreement_pct >= 70:
-            market_desc = f"STRONG {direction} — {agreement_pct}% agree"
-        elif agreement_pct >= 45:
-            market_desc = f"MODERATE {direction} — {agreement_pct}% agree"
-        else:
-            market_desc = f"WEAK {direction} — mixed signals"
-
-        # Trend type hint
-        trend_strats  = {"Supertrend", "EMA Ribbon", "Hull MA", "MA Crossover"}
-        range_strats  = {"RSI Oscillator", "Bollinger Bands", "Mean Reversion", "VWAP Bands"}
-        trend_votes   = sum(1 for s, d in signal_details.items()
-                            if s in trend_strats and d.get("action") == direction.lower())
-        range_votes   = sum(1 for s, d in signal_details.items()
-                            if s in range_strats and d.get("action") == direction.lower())
-
-        if trend_votes >= 2:
-            regime = "TRENDING"
-        elif range_votes >= 2:
-            regime = "RANGING"
-        else:
-            regime = "MIXED"
-
-        # Strategy hint text
-        if regime == "TRENDING":
-            hint = f"  ★ Supertrend/EMA Ribbon best for trending market"
-        elif regime == "RANGING":
-            hint = f"  ★ RSI/Bollinger best for ranging market"
-        else:
-            hint = f"  ★ STC (Schaff) handles mixed conditions well"
-
-        # Store for Apply button
-        self._suggest_data = {
-            "strategy": best_name,
-            "sl_pct":   sl_pct,
-            "tp_pct":   tp_pct,
-        }
-
-        # Update display
-        conf_bar = "█" * int(best_conf * 10) + "░" * (10 - int(best_conf * 10))
-        self._sug_strategy.config(
-            text=f"▶ {best_name}  [{conf_bar}] {best_conf:.0%} conf",
-            fg=dir_color
-        )
-        self._sug_sl.config(
-            text=f"{sl_pct:.2f}%  (ATR-based)" if sl_pct else "—",
-            fg=RED_HI
-        )
-        self._sug_tp.config(
-            text=f"{tp_pct:.2f}%  (2:1 R/R)" if tp_pct else "—",
-            fg=GREEN_HI
-        )
-        self._sug_market.config(text=f"{market_desc}  |  {regime}", fg=dir_color)
-        try:
-            self._strategy_hint.config(text=hint)
-        except Exception:
-            pass
-        self._apply_btn.config(state="normal")
-
-    def _apply_suggestion(self) -> None:
-        """Fill bot config fields from the smart suggestion."""
-        d = self._suggest_data
-        if not d:
-            return
-        if d.get("strategy"):
-            self._strategy_var.set(d["strategy"])
-        if d.get("sl_pct") is not None:
-            self._sl_var.set(str(d["sl_pct"]))
-        if d.get("tp_pct") is not None:
-            self._tp_var.set(str(d["tp_pct"]))
-        self.gui_queue.put_nowait({
-            "type": "log",
-            "data": f"[SUGGEST] Applied: {d.get('strategy')} | SL:{d.get('sl_pct')}% TP:{d.get('tp_pct')}%"
-        })
-
-    # ------------------------------------------------------------------ #
-    # BOT CONTROL
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
+    # BOT LIFECYCLE
+    # ================================================================== #
 
     def start_bot(self) -> None:
         if not self.exchange.is_connected:
-            self._bot_status_lbl.config(text="✗ NOT CONNECTED — go to AUTH tab", fg=RED_HI)
+            messagebox.showerror("Not Connected", "Please connect to Gate.io first (AUTH tab).")
             return
 
+        # Validate inputs
         try:
-            amount = float(self._amount_var.get())
-            sl_pct = float(self._sl_var.get())
-            tp_pct = float(self._tp_var.get())
+            amount = float(self._amount_entry.get())
+            sl_pct = float(self._sl_entry.get())
+            tp_pct = float(self._tp_entry.get())
         except ValueError:
-            self._bot_status_lbl.config(text="✗ Invalid amount / SL / TP values", fg=RED_HI)
+            messagebox.showerror("Invalid Config", "Amount, SL%, and TP% must be numbers.")
             return
 
-        cfg = BotConfig(
-            symbol=self._pair_var.get(),
-            strategy_name=self._strategy_var.get(),
-            timeframe=self._tf_var.get(),
-            dry_run=self._dryrun_var.get(),
-            position_size_usd=amount,
-            use_fixed_usd=True,
-            stop_loss_pct=sl_pct,
-            take_profit_pct=tp_pct,
-            trailing_stop=True,
-            trailing_pct=min(sl_pct * 0.75, 1.5),
-            max_trades=1,
-            min_confidence=0.6,
-            interval=10,   # evaluate every 10s — fast signal reaction
+        if amount <= 0 or sl_pct <= 0 or tp_pct <= 0:
+            messagebox.showerror("Invalid Config", "Amount, SL%, and TP% must be positive.")
+            return
+
+        min_vol = self._vol_map.get(self._minvol_var.get(), 50_000)
+
+        self._is_running = True
+        self._start_time = time.time()
+        self._session_pnl = 0.0
+        self._win_count = 0
+        self._loss_count = 0
+
+        # Create scanner
+        self._scanner = AutoScanner(
+            exchange=self.exchange,
+            gui_queue=self.gui_queue,
+            min_volume=min_vol,
         )
 
-        self._engine = BotEngine(self.exchange, self.gui_queue)
-        self._engine.configure([cfg])
+        # Create engine (starts empty; configs added after scan)
+        self._engine = BotEngine(
+            exchange=self.exchange,
+            gui_queue=self.gui_queue,
+            global_max_positions=3,
+            rescan_callback=self._on_rescan_trigger,
+        )
+        self._engine.configure([])
         self._engine.start()
 
-        mode = "DRY RUN" if cfg.dry_run else "LIVE"
-        self._bot_status_lbl.config(
-            text=f"▶ BOT RUNNING — {cfg.symbol} / {cfg.strategy_name} / {mode}",
-            fg=GREEN_HI
-        )
+        # Start live price updater thread
+        self._price_stop = threading.Event()
+        threading.Thread(
+            target=self._price_update_loop,
+            daemon=True,
+            name="PriceUpdater",
+        ).start()
+
+        # Update UI
         self._start_btn.config(state="disabled")
         self._stop_btn.config(state="normal")
+        self._rescan_btn.config(state="normal")
+        self._bot_status_lbl.config(text="◉ SCANNING...", fg=YELLOW_HI)
 
-        self.gui_queue.put_nowait({
-            "type": "log",
-            "data": f"Bot started: {cfg.symbol} | {cfg.strategy_name} | {cfg.timeframe} | ${amount} | SL:{sl_pct}% TP:{tp_pct}% | {mode}"
-        })
-        
-        # Save current config to app_state for recovery
-        if self.app_state:
-            self.app_state._last_bot_config = {
-                "symbol": cfg.symbol,
-                "strategy": cfg.strategy_name,
-                "timeframe": cfg.timeframe,
-                "amount": amount,
-                "sl_pct": sl_pct,
-                "tp_pct": tp_pct,
-                "dry_run": cfg.dry_run
-            }
+        self._emit_log("[AUTO] Bot started — initial scan beginning...")
+
+        # Run first scan in daemon thread
+        threading.Thread(
+            target=self._do_scan_and_deploy,
+            daemon=True,
+            name="InitialScan",
+        ).start()
+
+    def _price_update_loop(self) -> None:
+        """Daemon thread: fetches live prices every 2s and pushes to position cards."""
+        while self._is_running and not self._price_stop.is_set():
+            try:
+                symbols = [s for s in self._slot_symbols if s is not None]
+                if symbols and self.exchange.is_connected:
+                    tickers = self.exchange.fetch_tickers(symbols)
+                    for sym, tick in tickers.items():
+                        price = float(tick.get("last") or tick.get("close") or 0)
+                        if not price:
+                            continue
+                        idx = self._find_slot(sym)
+                        if idx < 0:
+                            continue
+                        slot_data = self._slot_data[idx]
+                        if not slot_data:
+                            continue
+
+                        entry = float(slot_data.get("entry") or price)
+                        side = slot_data.get("side", "buy")
+                        sign = 1 if str(side).lower() == "buy" else -1
+                        pnl_pct = sign * (price - entry) / entry * 100 if entry else 0.0
+                        qty = float(slot_data.get("qty") or 0)
+                        pnl_usd = sign * qty * (price - entry) if qty and entry else 0.0
+
+                        updated = dict(slot_data)
+                        updated["current"] = price
+                        updated["pnl_pct"] = pnl_pct
+                        updated["pnl_usd"] = pnl_usd
+
+                        # Schedule UI update in main thread (thread-safe)
+                        self.frame.after(0, lambda i=idx, d=updated: self._update_slot(i, d))
+            except Exception as e:
+                logger.debug(f"Price updater: {e}")
+
+            self._price_stop.wait(timeout=2.0)
 
     def stop_bot(self) -> None:
+        self._is_running = False
+        if hasattr(self, "_price_stop"):
+            self._price_stop.set()
         if self._engine:
             self._engine.stop()
             self._engine = None
-        self._pos_data = {}
-        self._bot_status_lbl.config(text="■ BOT STOPPED", fg=GREEN_MID)
+        self._scanner = None
+
+        # Clear cards
+        for i in range(3):
+            self._clear_slot(i)
+        self._slot_symbols = [None, None, None]
+        self._slot_data = [{}, {}, {}]
+
         self._start_btn.config(state="normal")
         self._stop_btn.config(state="disabled")
-        self._force_sell_btn.config(state="disabled")
-        self._pos_lbl.config(text="  NO ACTIVE POSITION", fg=GREEN_DIM)
-        for lbl in (self._pos_cur_lbl, self._pos_pnl_lbl, self._pos_pnlp_lbl):
-            lbl.config(text="--", fg=WHITE_DIM)
-        self._pos_sl_lbl.config(text="--")
-        self._pos_tp_lbl.config(text="--")
-        self._pnl_bar_lbl.config(text="")
+        self._rescan_btn.config(state="disabled")
+        self._bot_status_lbl.config(text="■ BOT STOPPED", fg=GREEN_DIM)
+        self._pos_section_lbl.config(text="━━━━━━━━━━  OPEN POSITIONS (0/3)  ━━━━━━━━━━")
+        self._emit_log("[AUTO] Bot stopped.")
 
-    def _force_sell(self) -> None:
-        """Manually close the active position at market price."""
-        if not self._engine:
+    def _force_rescan(self) -> None:
+        if not self._is_running:
             return
-        
-        # Get the symbol from the active position, not the pair selector
-        if self._pos_data:
-            symbol = self._pos_data.get("symbol", self._pair_var.get())
-        else:
-            symbol = self._pair_var.get()
-            
-        self._force_sell_btn.config(state="disabled", text="[ ⏳ CLOSING... ]")
-        threading.Thread(target=self._do_force_sell, args=(symbol,), daemon=True).start()
+        if self._scanning:
+            self._emit_log("[AUTO] Scan already in progress...")
+            return
+        self._emit_log("[AUTO] Force rescan triggered by user")
+        threading.Thread(
+            target=self._do_scan_and_deploy,
+            daemon=True,
+            name="ForceScan",
+        ).start()
 
-    def _do_force_sell(self, symbol: str) -> None:
+    def _on_rescan_trigger(self) -> None:
+        """Called by engine in daemon thread when a position closes."""
+        if not self._is_running:
+            return
+        open_count = len(self._engine.get_positions()) if self._engine else 0
+        self._emit_log(f"[AUTO] Position closed — {open_count}/3 open — rescanning for replacement...")
+        self._do_scan_and_deploy()
+
+    def _do_scan_and_deploy(self) -> None:
+        """
+        Run a full scan then deploy new BotConfigs for top pairs.
+        Runs in a daemon thread.
+        """
+        with self._scan_lock:
+            if self._scanning:
+                return
+            self._scanning = True
+
         try:
-            self._engine.force_close(symbol)
-            self.gui_queue.put_nowait({
-                "type": "log",
-                "data": f"[MANUAL] Force-closed position: {symbol}"
-            })
-        except Exception as e:
-            self.gui_queue.put_nowait({
-                "type": "log",
-                "data": f"[ERROR] Force sell failed: {e}"
-            })
-        finally:
-            # Reset button on main thread
-            self.frame.after(0, lambda: self._force_sell_btn.config(
-                text="[ ✕ FORCE\n    SELL ]", state="disabled"
+            if not self._is_running or not self._scanner:
+                return
+
+            # Exclude already-held symbols
+            current_positions = set()
+            if self._engine:
+                current_positions = set(self._engine.get_positions().keys())
+
+            self.frame.after(0, lambda: self._bot_status_lbl.config(
+                text="◉ SCANNING...", fg=YELLOW_HI
             ))
 
-    def on_position_update(self, data: dict) -> None:
-        """Called from main thread when bot reports a position update."""
-        if data.get("closed", False):
-            self._pos_data = {}
-            self._pos_lbl.config(text="  NO ACTIVE POSITION", fg=GREEN_DIM)
-            self._pos_cur_lbl.config(text="--", fg=WHITE_DIM)
-            self._pos_pnl_lbl.config(text="--", fg=WHITE_DIM)
-            self._pos_pnlp_lbl.config(text="--", fg=WHITE_DIM)
-            self._pos_sl_lbl.config(text="--")
-            self._pos_tp_lbl.config(text="--")
-            self._pnl_bar_lbl.config(text="")
-            self._force_sell_btn.config(state="disabled")
-            
-            # Remove from app_state
-            if self.app_state:
-                symbol = self._pair_var.get()
-                self.app_state.remove_position(symbol)
+            result = self._scanner.scan(exclude_symbols=current_positions)
+            self._last_scan = result
+
+            if not result.selected:
+                self._emit_log("[AUTO] No qualifying pairs found — will retry on next trigger")
+                self.frame.after(0, lambda: self._bot_status_lbl.config(
+                    text="▶ RUNNING — no signal", fg=GREEN_MID
+                ))
+                return
+
+            # Build BotConfigs for selected pairs
+            try:
+                amount = float(self._amount_entry.get())
+                sl_pct = float(self._sl_entry.get())
+                tp_pct = float(self._tp_entry.get())
+            except ValueError:
+                amount, sl_pct, tp_pct = (
+                    config.AUTO_DEFAULT_AMOUNT_USD,
+                    config.AUTO_DEFAULT_SL_PCT,
+                    config.AUTO_DEFAULT_TP_PCT,
+                )
+
+            new_configs = []
+            for ps in result.selected:
+                cfg = BotConfig(
+                    symbol=ps.symbol,
+                    strategy_name=_best_strategy(),
+                    timeframe=config.SCANNER_TIMEFRAME,
+                    dry_run=False,
+                    position_size_usd=amount,
+                    use_fixed_usd=True,
+                    stop_loss_pct=sl_pct,
+                    take_profit_pct=tp_pct,
+                    trailing_stop=True,
+                    trailing_pct=config.AUTO_DEFAULT_TRAILING_PCT,
+                    use_atr_stop=False,
+                    max_trades=1,
+                    min_confidence=config.SCANNER_MIN_CONFIDENCE,
+                    product_type="spot",
+                    interval=10,
+                )
+                new_configs.append(cfg)
+
+            if self._engine:
+                self._engine.update_configs(new_configs)
+
+            sel_str = ", ".join(ps.symbol for ps in result.selected)
+            self._emit_log(f"[AUTO] Deployed configs: {sel_str}")
+            self.frame.after(0, lambda: self._bot_status_lbl.config(
+                text=f"▶ AUTO BOT RUNNING", fg=GREEN_HI
+            ))
+
+        finally:
+            with self._scan_lock:
+                self._scanning = False
+
+    # ================================================================== #
+    # SLOT MANAGEMENT
+    # ================================================================== #
+
+    def _assign_slot(self, symbol: str) -> int:
+        """Assign symbol to first free slot. Returns slot index or -1."""
+        for i, s in enumerate(self._slot_symbols):
+            if s is None:
+                self._slot_symbols[i] = symbol
+                return i
+        return -1
+
+    def _find_slot(self, symbol: str) -> int:
+        """Find slot index for symbol, or -1."""
+        try:
+            return self._slot_symbols.index(symbol)
+        except ValueError:
+            return -1
+
+    def _clear_slot(self, idx: int) -> None:
+        """Reset a slot to empty state."""
+        self._slot_symbols[idx] = None
+        self._slot_data[idx] = {}
+        w = self._card_frames[idx]
+        w["pair_lbl"].config(text="EMPTY", fg=GREEN_DIM)
+        w["side_lbl"].config(text="")
+        w["entry_lbl"].config(text="—", fg=WHITE_DIM)
+        w["current_lbl"].config(text="—", fg=WHITE_DIM)
+        w["pnl_lbl"].config(text="—", fg=GREEN_DIM)
+        w["bar_lbl"].config(text="")
+        w["sl_lbl"].config(text="—")
+        w["tp_lbl"].config(text="—")
+        w["sell_btn"].config(state="disabled")
+        # Border back to dim
+        w["pair_lbl"].master.master.config(highlightbackground=GREEN_DIM)
+
+    def _update_slot(self, idx: int, data: dict) -> None:
+        """Update card display for slot idx from position data dict."""
+        self._slot_data[idx] = data
+        w = self._card_frames[idx]
+
+        symbol = data.get("symbol", "")
+        side = data.get("side", "buy").upper()
+        entry = data.get("entry", 0.0)
+        current = data.get("current", entry)
+        pnl_usd = data.get("pnl_usd", 0.0)
+        pnl_pct = data.get("pnl_pct", 0.0)
+        sl_price = data.get("sl_price")
+        tp_price = data.get("tp_price")
+
+        pnl_color = GREEN_HI if pnl_usd >= 0 else RED_HI
+        pnl_sign = "+" if pnl_usd >= 0 else ""
+
+        w["pair_lbl"].config(text=symbol, fg=GREEN_HI)
+        w["side_lbl"].config(
+            text=f"{'▲' if side == 'BUY' else '▼'} {side}",
+            fg=GREEN_HI if side == "BUY" else RED_HI,
+        )
+        # Format prices: full decimal precision (no rounding)
+        w["entry_lbl"].config(text=f"${entry}", fg=WHITE_DIM)
+        w["current_lbl"].config(text=f"${current}", fg=WHITE_DIM)
+        w["pnl_lbl"].config(
+            text=f"{pnl_sign}${pnl_usd:,.2f}  ({pnl_sign}{pnl_pct:.2f}%)",
+            fg=pnl_color,
+        )
+
+        # PnL bar
+        bar_str, bar_color = self._pnl_bar(pnl_pct, data.get("sl_pct", 2.0), data.get("tp_pct", 3.0))
+        w["bar_lbl"].config(text=bar_str, fg=bar_color)
+
+        if sl_price is not None:
+            w["sl_lbl"].config(text=f"${sl_price}")
+        if tp_price is not None:
+            w["tp_lbl"].config(text=f"${tp_price}")
+
+        w["sell_btn"].config(state="normal")
+        w["anim_lbl"].config(text="")
+
+        # Border color: green if profit, red if loss
+        border_col = GREEN_MID if pnl_usd >= 0 else "#550000"
+        w["pair_lbl"].master.master.config(highlightbackground=border_col)
+
+    def _force_sell_slot(self, idx: int) -> None:
+        symbol = self._slot_symbols[idx]
+        if not symbol or not self._engine:
             return
 
-        self._pos_data = data
-        self._refresh_position_display(data.get("current") or data.get("entry", 0))
-        self._force_sell_btn.config(state="normal")
-        
-        # Save to app_state for persistence
-        if self.app_state:
-            symbol = data.get("symbol", self._pair_var.get())
-            self.app_state.add_position(symbol, data)
+        data = self._slot_data[idx]
+        pnl = data.get("pnl_usd", 0.0)
+        pnl_str = f"+${pnl:.2f}" if pnl >= 0 else f"-${abs(pnl):.2f}"
+
+        if not messagebox.askyesno(
+            "Force Sell",
+            f"Close {symbol} at market price?\nCurrent PnL: {pnl_str}",
+        ):
+            return
+
+        w = self._card_frames[idx]
+        w["sell_btn"].config(text="[ ⏳ CLOSING... ]", state="disabled")
+
+        def _do_close():
+            try:
+                self._engine.force_close(symbol)
+            except Exception as e:
+                self._emit_log(f"[ERROR] Force close failed: {e}")
+            finally:
+                self.frame.after(0, lambda: w["sell_btn"].config(text="[ ✕  FORCE SELL ]"))
+
+        threading.Thread(target=_do_close, daemon=True, name="ForceClose").start()
+
+    def _pnl_bar(self, pnl_pct: float, sl_pct: float, tp_pct: float, width: int = 18) -> tuple:
+        """Render a unicode block progress bar between SL and TP."""
+        total_range = sl_pct + tp_pct
+        if total_range <= 0:
+            return "SL ┤" + "░" * width + "├ TP", GREEN_DIM
+        # Position on bar: 0 = at SL, width = at TP
+        pos = (pnl_pct + sl_pct) / total_range
+        pos = max(0.0, min(1.0, pos))
+        filled = round(pos * width)
+        bar = "█" * filled + "░" * (width - filled)
+        color = GREEN_HI if pnl_pct >= 0 else RED_HI
+        return f"SL ┤{bar}├ TP", color
+
+    # ================================================================== #
+    # QUEUE HANDLERS (called from main thread via app.py _dispatch)
+    # ================================================================== #
+
+    def on_position_update(self, data: dict) -> None:
+        symbol = data.get("symbol")
+        if not symbol:
+            return
+
+        if data.get("closed"):
+            idx = self._find_slot(symbol)
+            if idx >= 0:
+                self._clear_slot(idx)
+            self._refresh_pos_header()
+            return
+
+        # Assign to slot if new
+        idx = self._find_slot(symbol)
+        if idx < 0:
+            idx = self._assign_slot(symbol)
+        if idx < 0:
+            return  # all slots full, shouldn't happen
+
+        # Compute sl/tp % for bar
+        entry = data.get("entry", 0.0) or 1.0
+        sl = data.get("sl_price")
+        tp = data.get("tp_price")
+        sl_pct = abs((sl - entry) / entry * 100) if sl and entry else 2.0
+        tp_pct = abs((tp - entry) / entry * 100) if tp and entry else 3.0
+        data["sl_pct"] = sl_pct
+        data["tp_pct"] = tp_pct
+
+        self._update_slot(idx, data)
+        self._refresh_pos_header()
 
     def on_ticker_update(self, data: dict) -> None:
-        """WebSocket price tick — update position P&L in real-time and check SL/TP."""
-        if not self._pos_data:
+        symbol = data.get("symbol")
+        price = data.get("last") or data.get("price")
+        if not symbol or not price:
             return
-            
-        ticker = data.get("ticker", {})
-        pair   = data.get("pair", "")
-        
-        # More lenient pair comparison
-        pos_symbol = self._pos_data.get("symbol", "")
-        pos_symbol_normalized = pos_symbol.replace("/", "").replace("_", "")
-        pair_normalized = pair.replace("/", "").replace("_", "")
-        
-        if pair_normalized != pos_symbol_normalized:
+
+        idx = self._find_slot(symbol)
+        if idx < 0:
             return
-            
-        price = ticker.get("last") or 0
-        if not price:
+
+        slot_data = self._slot_data[idx]
+        if not slot_data:
             return
-        
-        # Debug logging
-        import logging
-        logger = logging.getLogger("gatebot.bot")
-        logger.debug(f"Bot tab ticker update: {pair} @ ${price} | Position: {pos_symbol}")
-        
-        self._refresh_position_display(float(price))
-        self._check_ws_sl_tp(float(price))
 
-    def _refresh_position_display(self, current_price: float) -> None:
-        """Recompute and render position stats from current_price."""
-        d = self._pos_data
-        if not d:
-            return
-        sym   = d.get("symbol", "")
-        side  = d.get("side", "").upper()
-        entry = d.get("entry", 0) or 0
-        qty   = d.get("qty", 0) or 0
-        sl    = d.get("sl_price")
-        tp    = d.get("tp_price")
+        price = float(price)
+        entry = slot_data.get("entry", price) or price
+        side = slot_data.get("side", "buy")
+        sign = 1 if str(side).lower() == "buy" else -1
+        pnl_pct = sign * (price - entry) / entry * 100 if entry else 0.0
+        qty = slot_data.get("qty", 0.0)
+        pnl_usd = sign * qty * (price - entry) if qty and entry else 0.0
 
-        # Recalculate P&L from live price
-        if entry and current_price:
-            sign_mult = 1 if side == "BUY" else -1
-            pnl_pct = sign_mult * (current_price - entry) / entry * 100
-            pnl_usd = pnl_pct / 100 * (entry * qty)
-        else:
-            pnl_pct = d.get("pnl_pct", 0) or 0
-            pnl_usd = d.get("pnl_usd", 0) or 0
+        updated = dict(slot_data)
+        updated["current"] = price
+        updated["pnl_pct"] = pnl_pct
+        updated["pnl_usd"] = pnl_usd
+        self._update_slot(idx, updated)
 
-        color = GREEN_HI if pnl_usd >= 0 else RED_HI
-        sign  = "+" if pnl_usd >= 0 else ""
+    def on_market_update(self, data: dict) -> None:  # noqa: ARG002
+        # No-op — automated bot doesn't use market signals from market tab
+        _ = data
 
-        # Header label
-        self._pos_lbl.config(
-            text=f"  ◈ {side}  {sym}   Entry: ${entry:,.4f}   Qty: {qty:.6f}",
-            fg=GREEN_HI if side == "BUY" else RED_HI
+    def on_bot_trade(self, data: dict) -> None:
+        t_type = data.get("type", "")
+        if t_type == "exit":
+            pnl = data.get("pnl_usd", 0.0)
+            self._session_pnl += pnl
+            if pnl > 0:
+                self._win_count += 1
+            else:
+                self._loss_count += 1
+            self._add_history_row(data)
+
+    def on_scan_update(self, data: dict) -> None:
+        phase = data.get("phase", "")
+        scanned = data.get("scanned", 0)
+        total = data.get("total", 0)
+        pct = int(data.get("progress", 0) * 100)
+        current_sym = data.get("current_symbol", "")
+
+        if phase == "starting":
+            # Clear treeview and reset live state
+            for row in self._scan_tree.get_children():
+                self._scan_tree.delete(row)
+            self._scan_live_rows = {}
+            self._scan_live_count = 0
+            self._scan_phase_lbl.config(text="◉ SCANNING", fg=YELLOW_HI)
+            self._scan_progress["value"] = 0
+            self._scan_count_lbl.config(text="0 / ?", fg=YELLOW_HI)
+            self._scan_current_lbl.config(text="")
+            self._scan_status_lbl.config(text="Scan starting...", fg=YELLOW_HI)
+
+        elif phase == "scanning":
+            # Update progress bar + current symbol label
+            self._scan_progress["value"] = pct
+            self._scan_count_lbl.config(text=f"{scanned} / {total}", fg=YELLOW_HI)
+            if current_sym:
+                self._scan_current_lbl.config(
+                    text=f"→ {current_sym}", fg=YELLOW_HI
+                )
+            self._scan_status_lbl.config(
+                text=f"Scanning {scanned}/{total} pairs...  Hold tight.",
+                fg=YELLOW_HI,
+            )
+
+        elif phase == "pair_scored":
+            # Live-insert the scored pair into the treeview
+            ps = data.get("scored_pair")
+            self._scan_progress["value"] = pct
+            self._scan_count_lbl.config(text=f"{scanned} / {total}", fg=YELLOW_HI)
+            if current_sym:
+                self._scan_current_lbl.config(text=f"→ {current_sym}", fg=YELLOW_HI)
+            if ps is not None:
+                self._scan_live_count += 1
+                votes_str = f"{ps.buy_votes}/{ps.total_strategies}"
+                vol_str = _fmt_volume(ps.volume_24h)
+                iid = self._scan_tree.insert(
+                    "", "end",
+                    values=(
+                        self._scan_live_count,
+                        ps.symbol,
+                        f"{ps.composite_score:.2f}",
+                        votes_str,
+                        f"{ps.avg_confidence * 100:.0f}%",
+                        vol_str,
+                        "SIGNAL ▲",
+                    ),
+                    tags=("scanning",),
+                )
+                self._scan_live_rows[ps.symbol] = iid
+                # Auto-scroll to show latest
+                self._scan_tree.see(iid)
+
+        elif phase == "complete":
+            result: ScanResult = data.get("result")
+            if result:
+                self._refresh_scan_treeview(result)
+            self._scan_phase_lbl.config(text="✓ COMPLETE", fg=GREEN_HI)
+            self._scan_progress["value"] = 100
+            self._scan_count_lbl.config(text=f"{total} / {total}", fg=GREEN_MID)
+            self._scan_current_lbl.config(text="")
+
+        elif phase == "trigger":
+            reason = data.get("reason", "")
+            open_count = data.get("open_count", 0)
+            self._scan_phase_lbl.config(text="◉ RESCAN", fg=YELLOW_HI)
+            self._scan_progress["value"] = 0
+            for row in self._scan_tree.get_children():
+                self._scan_tree.delete(row)
+            self._scan_live_rows = {}
+            self._scan_live_count = 0
+            self._scan_status_lbl.config(
+                text=f"Rescanning — {open_count}/3 open — reason: {reason}",
+                fg=YELLOW_HI,
+            )
+
+    # ================================================================== #
+    # HELPERS
+    # ================================================================== #
+
+    def _refresh_scan_treeview(self, result: ScanResult) -> None:
+        # Clear whatever was live-inserted and rebuild sorted final view
+        for row in self._scan_tree.get_children():
+            self._scan_tree.delete(row)
+        self._scan_live_rows = {}
+        self._scan_live_count = 0
+
+        selected_symbols = {ps.symbol for ps in result.selected}
+
+        for i, ps in enumerate(result.candidates[:20]):
+            if ps.symbol in selected_symbols:
+                tag = "selected"
+                status = "TRADING ✓"
+            else:
+                tag = "available"
+                status = "standby"
+            votes_str = f"{ps.buy_votes}/{ps.total_strategies}"
+            vol_str = _fmt_volume(ps.volume_24h)
+            self._scan_tree.insert(
+                "", "end",
+                values=(
+                    i + 1,
+                    ps.symbol,
+                    f"{ps.composite_score:.2f}",
+                    votes_str,
+                    f"{ps.avg_confidence * 100:.0f}%",
+                    vol_str,
+                    status,
+                ),
+                tags=(tag,),
+            )
+
+        ts = time.strftime("%H:%M:%S", time.localtime(result.timestamp))
+        self._scan_status_lbl.config(
+            text=(
+                f"Last scan: {ts}  |  "
+                f"{result.total_scanned} checked  |  "
+                f"{len(result.candidates)} signals found  |  "
+                f"{len(result.selected)} trading  |  "
+                f"{result.scan_duration_sec:.1f}s"
+            ),
+            fg=GREEN_MID,
         )
 
-        # Stat boxes
-        self._pos_cur_lbl.config(text=f"${current_price:,.4f}", fg=WHITE_DIM)
-        self._pos_pnl_lbl.config(text=f"{sign}${pnl_usd:.3f}", fg=color)
-        self._pos_pnlp_lbl.config(text=f"{sign}{pnl_pct:.2f}%", fg=color)
-        self._pos_sl_lbl.config(text=f"${sl:,.4f}" if sl else "--")
-        self._pos_tp_lbl.config(text=f"${tp:,.4f}" if tp else "--")
-
-        # P&L progress bar (range: -SL% to +TP%)
-        sl_pct = abs((sl - entry) / entry * 100) if sl and entry else 2.0
-        tp_pct = abs((tp - entry) / entry * 100) if tp and entry else 4.0
-        total_range = sl_pct + tp_pct
-        progress = (pnl_pct + sl_pct) / total_range if total_range else 0.5
-        progress = max(0.0, min(1.0, progress))
-        filled  = int(progress * 20)
-        bar_fg  = GREEN_HI if pnl_usd >= 0 else RED_HI
-        bar_str = "█" * filled + "░" * (20 - filled)
-        self._pnl_bar_lbl.config(
-            text=f"  SL ┤{bar_str}├ TP   [{sign}{pnl_pct:.2f}%]",
-            fg=bar_fg
+    def _refresh_pos_header(self) -> None:
+        count = sum(1 for s in self._slot_symbols if s is not None)
+        self._pos_section_lbl.config(
+            text=f"━━━━━━━━━━  OPEN POSITIONS ({count}/3)  ━━━━━━━━━━"
         )
+        self._pos_count_lbl.config(text=f"Positions: {count}/3")
 
-    def _check_ws_sl_tp(self, price: float) -> None:
-        """Instantly trigger force-close if WebSocket price hits SL or TP."""
-        if not self._engine or not self._pos_data:
-            return
-        d    = self._pos_data
-        side = d.get("side", "").upper()
-        sl   = d.get("sl_price")
-        tp   = d.get("tp_price")
-        sym  = d.get("symbol", "")
-        if not sym:
-            return
+    def _add_history_row(self, data: dict) -> None:
+        pnl = data.get("pnl_usd", 0.0)
+        tag = "win" if pnl > 0 else ("loss" if pnl < 0 else "flat")
+        sign = "+" if pnl >= 0 else ""
+        ts = time.strftime("%H:%M:%S")
+        row = (
+            ts,
+            data.get("symbol", ""),
+            data.get("side", "").upper(),
+            f"${data.get('entry', 0):.12f}",
+            f"${data.get('exit', 0):.12f}",
+            f"{sign}${pnl:.12f}",
+            f"{sign}{data.get('pnl_pct', 0):.12f}%",
+            data.get("reason", ""),
+        )
+        self._hist_tree.insert("", 0, values=row, tags=(tag,))
+        self._trade_history.insert(0, data)
+        # Keep last 50
+        if len(self._trade_history) > 50:
+            self._trade_history = self._trade_history[:50]
+        children = self._hist_tree.get_children()
+        if len(children) > 50:
+            self._hist_tree.delete(children[-1])
 
-        hit = None
-        if sl and side == "BUY"  and price <= sl: hit = "SL"
-        if tp and side == "BUY"  and price >= tp: hit = "TP"
-        if sl and side == "SELL" and price >= sl: hit = "SL"
-        if tp and side == "SELL" and price <= tp: hit = "TP"
+    def _emit_log(self, msg: str) -> None:
+        try:
+            self.gui_queue.put_nowait({"type": "log", "data": msg})
+        except queue.Full:
+            pass
 
-        if hit:
-            logger.info(f"[WS] {hit} triggered for {sym} @ ${price:.4f} — force closing")
-            self._pos_data = {}   # clear immediately to avoid double-trigger
-            threading.Thread(target=self._do_force_sell, args=(sym,), daemon=True).start()
+    # ================================================================== #
+    # TIMERS
+    # ================================================================== #
+
+    def _start_clock(self) -> None:
+        self._tick_status()
+
+    def _tick_status(self) -> None:
+        try:
+            if self._is_running and self._start_time:
+                elapsed = int(time.time() - self._start_time)
+                h, rem = divmod(elapsed, 3600)
+                m, s = divmod(rem, 60)
+                self._uptime_lbl.config(text=f"Uptime: {h:02d}:{m:02d}:{s:02d}", fg=GREEN_MID)
+
+                pnl_color = GREEN_HI if self._session_pnl >= 0 else RED_HI
+                sign = "+" if self._session_pnl >= 0 else ""
+                self._pnl_lbl.config(
+                    text=f"Session PnL: {sign}${self._session_pnl:.12f}", fg=pnl_color
+                )
+
+                total = self._win_count + self._loss_count
+                wr = f"{self._win_count / total * 100:.0f}%" if total > 0 else "--%"
+                self._wins_lbl.config(
+                    text=f"Wins: {self._win_count}  Losses: {self._loss_count}  Win Rate: {wr}",
+                    fg=GREEN_MID,
+                )
+        except Exception:
+            pass
+
+        self.frame.after(1000, self._tick_status)
+
+    def _start_scan_anim(self) -> None:
+        self._tick_scan_anim()
+
+    def _tick_scan_anim(self) -> None:
+        global _SCAN_ANIM_IDX
+        try:
+            if self._is_running:
+                frame = _SCAN_ANIM[_SCAN_ANIM_IDX % len(_SCAN_ANIM)]
+                _SCAN_ANIM_IDX += 1
+                for i, sym in enumerate(self._slot_symbols):
+                    if sym is None:
+                        self._card_frames[i]["anim_lbl"].config(
+                            text=f"  {frame}  awaiting signal...", fg=GREEN_DIM
+                        )
+                    else:
+                        self._card_frames[i]["anim_lbl"].config(text="")
+        except Exception:
+            pass
+
+        self.frame.after(200, self._tick_scan_anim)
+
+
+# ================================================================== #
+# HELPERS
+# ================================================================== #
+
+def _best_strategy() -> str:
+    """Return the highest-priority scanner strategy name."""
+    priority = ["Supertrend", "EMA Ribbon", "MACD", "RSI Oscillator", "Hull MA"]
+    for name in priority:
+        if name in config.SCANNER_STRATEGIES:
+            return name
+    return config.SCANNER_STRATEGIES[0] if config.SCANNER_STRATEGIES else "Supertrend"
+
+
+def _fmt_volume(vol: float) -> str:
+    if vol >= 1_000_000:
+        return f"${vol / 1_000_000:.1f}M"
+    elif vol >= 1_000:
+        return f"${vol / 1_000:.0f}k"
+    return f"${vol:.0f}"
