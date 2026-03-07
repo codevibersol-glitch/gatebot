@@ -24,7 +24,7 @@ logger = logging.getLogger("gatebot.scanner")
 class PairScore:
     """Score for a single tradeable pair."""
     symbol: str
-    action: str                       # always "buy"
+    action: str                       # "buy" or "wait"
     buy_votes: int
     total_strategies: int
     avg_confidence: float
@@ -36,6 +36,8 @@ class PairScore:
     vol_surge: float = 0.0            # current vol / 20-bar avg
     htf_confirmed: bool = False       # 1h trend agrees with signal
     scanned_at: float = field(default_factory=time.time)
+    vote_details: list = field(default_factory=list)  # ["Supertrend=✓BUY(60%)[bullish]", ...]
+    skip_reason: Optional[str] = None  # Why this pair was rejected
 
 
 @dataclass
@@ -169,6 +171,7 @@ class AutoScanner:
                 )
                 if ps is not None:
                     scores.append(ps)
+                    # Emit ALL pairs (not just passing ones) for UI display
                     self._emit_scan_update("pair_scored", progress, i + 1, total,
                                           current_symbol=symbol, scored_pair=ps)
             except Exception as e:
@@ -227,6 +230,7 @@ class AutoScanner:
         confidences = []
         atr_stops   = []
         vote_details = []
+        skip_reason = None
 
         for strat_name in self.strategies:
             try:
@@ -237,7 +241,7 @@ class AutoScanner:
                 reason     = result.get("reason", "")  # Get the reason for the signal
                 total_strats += 1
                 short_name = strat_name.split(" ")[0]
-                
+
                 # Build detailed vote info
                 if action == "buy":
                     buy_votes += 1
@@ -255,16 +259,8 @@ class AutoScanner:
 
         # Verbose vote breakdown
         self._emit_log(f"[SCAN] {symbol}: [{' | '.join(vote_details)}]")
-        self._emit_log(f"[SCAN] {symbol} summary: {buy_votes}/{total_strats} BUY votes, avg_conf={sum(confidences)/len(confidences) if confidences else 0:.0%}")
-
-        if total_strats == 0 or buy_votes < self.min_votes:
-            self._emit_log(f"[SCAN] {symbol}: skip — votes {buy_votes}/{total_strats} < {self.min_votes} needed")
-            return None
-
         avg_conf = sum(confidences) / len(confidences) if confidences else 0.0
-        if avg_conf < self.min_confidence:
-            self._emit_log(f"[SCAN] {symbol}: skip — conf {avg_conf:.2f} < {self.min_confidence:.2f} needed")
-            return None
+        self._emit_log(f"[SCAN] {symbol} summary: {buy_votes}/{total_strats} BUY votes, avg_conf={avg_conf:.0%}")
 
         # ── ADX trend strength ──────────────────────────────────────────
         adx_val = 0.0
@@ -274,11 +270,6 @@ class AutoScanner:
             adx_val = float(raw) if raw is not None and not (raw != raw) else 0.0
         except Exception:
             pass
-
-        # Hard filter: skip pairs in choppy markets if ADX threshold set
-        if self.adx_min > 0 and adx_val < self.adx_min:
-            self._emit_log(f"[SCAN] {symbol}: skip — ADX {adx_val:.1f} < {self.adx_min} needed")
-            return None
 
         # ── Volume surge ────────────────────────────────────────────────
         vol_surge = 1.0
@@ -291,19 +282,22 @@ class AutoScanner:
         except Exception:
             pass
 
-        # Hard filter: skip pairs with no volume interest
-        if self.vol_surge_min > 1.0 and vol_surge < self.vol_surge_min:
-            self._emit_log(f"[SCAN] {symbol}: skip — vol_surge {vol_surge:.2f} < {self.vol_surge_min} needed")
-            return None
-
         # ── 1h trend confirmation ────────────────────────────────────────
         htf_confirmed = True   # default: pass if no HTF timeframe configured
         if self.confirm_tf:
             htf_confirmed = self._check_htf_trend(symbol)
 
-        if not htf_confirmed:
-            self._emit_log(f"[SCAN] {symbol}: skip — 1h HTF trend not confirmed (price below EMA-21 or no strategy agrees on 1h)")
-            return None
+        # ── Check filters and set skip reason ───────────────────────────
+        if total_strats == 0 or buy_votes < self.min_votes:
+            skip_reason = f"votes {buy_votes}/{total_strats} < {self.min_votes}"
+        elif avg_conf < self.min_confidence:
+            skip_reason = f"conf {avg_conf:.2f} < {self.min_confidence:.2f}"
+        elif self.adx_min > 0 and adx_val < self.adx_min:
+            skip_reason = f"ADX {adx_val:.1f} < {self.adx_min}"
+        elif self.vol_surge_min > 1.0 and vol_surge < self.vol_surge_min:
+            skip_reason = f"vol_surge {vol_surge:.2f} < {self.vol_surge_min}"
+        elif not htf_confirmed:
+            skip_reason = "1h HTF not confirmed"
 
         # ── ATR stop (median of agreeing strategies) ─────────────────────
         atr_stop_val = None
@@ -317,7 +311,7 @@ class AutoScanner:
 
         return PairScore(
             symbol=symbol,
-            action="buy",
+            action="buy" if buy_votes >= self.min_votes and not skip_reason else "wait",
             buy_votes=buy_votes,
             total_strategies=total_strats,
             avg_confidence=avg_conf,
@@ -328,6 +322,8 @@ class AutoScanner:
             adx=adx_val,
             vol_surge=vol_surge,
             htf_confirmed=htf_confirmed,
+            vote_details=vote_details,
+            skip_reason=skip_reason,
         )
 
     def _check_htf_trend(self, symbol: str) -> bool:

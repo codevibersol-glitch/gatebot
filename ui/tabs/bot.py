@@ -16,7 +16,7 @@ from gatebot.trading.engine import BotEngine, BotConfig
 from gatebot.trading.scanner import AutoScanner, ScanResult
 from gatebot.ui.style import (
     BG, BG_PANEL, BG_INPUT, GREEN_HI, GREEN_MID, GREEN_DIM,
-    RED_HI, YELLOW_HI, WHITE_DIM, FONT_SMALL, FONT_MONO,
+    RED_HI, YELLOW_HI, WHITE_DIM, CYAN_HI, FONT_SMALL, FONT_MONO,
 )
 from gatebot import config
 from gatebot.state import AppState
@@ -142,6 +142,20 @@ class BotTab:
                                     font=("Courier", 10, "bold"))
         self._maxpos_lbl.pack(side="left", padx=(0, 14))
 
+        _lbl(row1, "MARKET")
+        self._market_var = tk.StringVar(value="SPOT")
+        market_cb = ttk.Combobox(row1, textvariable=self._market_var,
+                                  values=["SPOT", "FUTURES"], width=8,
+                                  state="readonly", font=FONT_MONO)
+        market_cb.pack(side="left", padx=(0, 6))
+
+        _lbl(row1, "LEVERAGE")
+        self._leverage_entry = _entry(row1, str(config.AUTO_DEFAULT_LEVERAGE), width=4)
+        self._leverage_hint = tk.Label(row1, text="(futures only)",
+                                       fg=GREEN_DIM, bg=BG_PANEL,
+                                       font=("Courier", 8))
+        self._leverage_hint.pack(side="left", padx=(0, 6))
+
         # Buttons
         row2 = tk.Frame(cfg_frame, bg=BG_PANEL)
         row2.pack(fill="x", padx=10, pady=(0, 8))
@@ -175,6 +189,27 @@ class BotTab:
             padx=12, pady=6, command=self._force_rescan, state="disabled",
         )
         self._rescan_btn.pack(side="left", padx=(0, 8))
+
+        self._sync_btn = tk.Button(
+            row2, text="[ ⟳  SYNC WALLET ]",
+            fg=GREEN_MID, bg=BG_PANEL,
+            activebackground="#001a00", activeforeground=GREEN_HI,
+            font=("Courier", 11, "bold"), relief="flat", bd=1,
+            highlightbackground=GREEN_DIM, highlightthickness=1,
+            padx=12, pady=6, command=self._sync_wallet,
+        )
+        self._sync_btn.pack(side="left", padx=(0, 8))
+
+        # 1h HTF trend filter toggle
+        self._htf_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            row2, text="1H TREND FILTER",
+            variable=self._htf_var,
+            fg=GREEN_DIM, bg=BG_PANEL,
+            activebackground=BG_PANEL, activeforeground=GREEN_HI,
+            selectcolor=BG_INPUT,
+            font=("Courier", 9), relief="flat",
+        ).pack(side="left", padx=(14, 0))
 
     # ── [B] Scan results treeview ─────────────────────────────────────────
 
@@ -225,18 +260,19 @@ class BotTab:
                               highlightbackground=GREEN_DIM, highlightthickness=1)
         scan_frame.pack(fill="x", pady=(0, 6))
 
-        cols = ("#", "PAIR", "SCORE", "VOTES", "CONF%", "VOL 24H", "STATUS")
+        cols = ("#", "PAIR", "SCORE", "VOTES", "CONF%", "ADX", "1H✓", "VOL 24H", "STRATEGIES", "STATUS")
         self._scan_tree = ttk.Treeview(
-            scan_frame, columns=cols, show="headings", height=6,
+            scan_frame, columns=cols, show="headings", height=8,
         )
-        widths = [30, 120, 70, 70, 70, 110, 120]
+        widths = [30, 110, 60, 60, 60, 50, 45, 90, 280, 100]
         for col, w in zip(cols, widths):
-            self._scan_tree.heading(col, text=col, anchor="center")
-            self._scan_tree.column(col, width=w, anchor="center", stretch=False)
+            self._scan_tree.heading(col, text=col, anchor="w")
+            self._scan_tree.column(col, width=w, anchor="w", stretch=False)
 
         self._scan_tree.tag_configure("selected",  foreground=GREEN_HI,  background="#001a00")
         self._scan_tree.tag_configure("available", foreground=GREEN_DIM,  background=BG_PANEL)
         self._scan_tree.tag_configure("scanning",  foreground=YELLOW_HI, background="#1a1400")
+        self._scan_tree.tag_configure("rejected",  foreground=RED_HI,    background="#1a0000")
 
         sb = ttk.Scrollbar(scan_frame, orient="vertical", command=self._scan_tree.yview)
         self._scan_tree.configure(yscrollcommand=sb.set)
@@ -360,7 +396,7 @@ class BotTab:
         w["entry_lbl"] = tk.Label(pr, text="—", fg=WHITE_DIM, bg=BG_PANEL, font=FONT_MONO)
         w["entry_lbl"].pack(side="left", padx=(4, 14))
         tk.Label(pr, text="Now:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["current_lbl"] = tk.Label(pr, text="—", fg=WHITE_DIM, bg=BG_PANEL, font=FONT_MONO)
+        w["current_lbl"] = tk.Label(pr, text="—", fg=CYAN_HI, bg=BG_PANEL, font=FONT_MONO)
         w["current_lbl"].pack(side="left", padx=(4, 0))
 
         # PnL row
@@ -470,11 +506,23 @@ class BotTab:
         self._win_count = 0
         self._loss_count = 0
 
+        # Capture market type + leverage before spawning threads
+        self._market_type = self._market_var.get().lower()   # "spot" or "futures"
+        try:
+            self._leverage = int(self._leverage_entry.get())
+        except ValueError:
+            self._leverage = config.AUTO_DEFAULT_LEVERAGE
+
+        # Capture HTF filter setting before spawning threads
+        confirm_tf = "1h" if self._htf_var.get() else ""
+
         # Create scanner
         self._scanner = AutoScanner(
             exchange=self.exchange,
             gui_queue=self.gui_queue,
             min_volume=min_vol,
+            market_type=self._market_type,
+            confirm_tf=confirm_tf,
         )
 
         # Create engine (starts empty; configs added after scan)
@@ -582,6 +630,77 @@ class BotTab:
             name="ForceScan",
         ).start()
 
+    def _sync_wallet(self) -> None:
+        """Fetch actual wallet holdings from API and show any non-dust positions (>$2) in the cards."""
+        if not self.exchange.is_connected:
+            self._emit_log("[SYNC] Not connected to exchange")
+            return
+        self._emit_log("[SYNC] Fetching wallet holdings from Gate.io...")
+        self._sync_btn.config(state="disabled", text="[ ⟳  SYNCING... ]")
+
+        def _do_sync():
+            _QUOTE = {"USDT", "USDC", "BTC", "ETH", "BNB", "BUSD", "DAI", "EUR", "USD"}
+            try:
+                balance = self.exchange.fetch_balance()
+                found = []
+                for currency, info in balance.items():
+                    if currency in _QUOTE:
+                        continue
+                    total = float(info.get("total") or info.get("free") or 0)
+                    if total <= 0:
+                        continue
+                    symbol = f"{currency}/USDT"
+                    try:
+                        ticker = self.exchange.fetch_ticker(symbol)
+                        price = float(ticker.get("last") or 0)
+                        if not price:
+                            continue
+                        notional = total * price
+                        if notional < 2.0:
+                            continue  # dust
+                        # Try to get real avg cost
+                        entry = price
+                        try:
+                            cost_info = self.exchange.get_average_cost(symbol)
+                            if cost_info.get("average_cost"):
+                                entry = cost_info["average_cost"]
+                        except Exception:
+                            pass
+                        pnl_usd = total * (price - entry)
+                        pnl_pct = (price - entry) / entry * 100 if entry else 0.0
+                        found.append({
+                            "symbol": symbol,
+                            "side": "BUY",
+                            "qty": total,
+                            "entry": entry,
+                            "current": price,
+                            "pnl_usd": pnl_usd,
+                            "pnl_pct": pnl_pct,
+                            "sl_price": None,
+                            "tp_price": None,
+                        })
+                    except Exception:
+                        continue
+
+                def _update():
+                    # Clear all slots first, then repopulate from wallet
+                    for i in range(3):
+                        self._clear_slot(i)
+                    self._slot_symbols = [None, None, None]
+                    for pos_data in found[:3]:
+                        self.on_position_update(pos_data)
+                    n = len(found)
+                    self._emit_log(f"[SYNC] Found {n} holding(s) above $2")
+                    self._sync_btn.config(state="normal", text="[ ⟳  SYNC WALLET ]")
+
+                self.frame.after(0, _update)
+            except Exception as e:
+                self._emit_log(f"[SYNC] Error: {e}")
+                self.frame.after(0, lambda: self._sync_btn.config(
+                    state="normal", text="[ ⟳  SYNC WALLET ]"))
+
+        threading.Thread(target=_do_sync, daemon=True, name="SyncWallet").start()
+
     def _on_rescan_trigger(self) -> None:
         """Called by engine in daemon thread when a position closes."""
         if not self._is_running:
@@ -635,6 +754,9 @@ class BotTab:
                     config.AUTO_DEFAULT_TP_PCT,
                 )
 
+            market_type = getattr(self, "_market_type", "spot")
+            leverage    = getattr(self, "_leverage", 1)
+
             new_configs = []
             for ps in result.selected:
                 cfg = BotConfig(
@@ -651,7 +773,10 @@ class BotTab:
                     use_atr_stop=False,
                     max_trades=1,
                     min_confidence=config.SCANNER_MIN_CONFIDENCE,
-                    product_type="spot",
+                    product_type=market_type,
+                    use_leverage=(market_type == "futures"),
+                    leverage=leverage if market_type == "futures" else 1,
+                    margin_mode=config.AUTO_DEFAULT_MARGIN_MODE,
                     interval=10,
                 )
                 new_configs.append(cfg)
@@ -696,7 +821,7 @@ class BotTab:
         w["pair_lbl"].config(text="EMPTY", fg=GREEN_DIM)
         w["side_lbl"].config(text="")
         w["entry_lbl"].config(text="—", fg=WHITE_DIM)
-        w["current_lbl"].config(text="—", fg=WHITE_DIM)
+        w["current_lbl"].config(text="—", fg=CYAN_HI)
         w["pnl_lbl"].config(text="—", fg=GREEN_DIM)
         w["bar_lbl"].config(text="")
         w["sl_lbl"].config(text="—")
@@ -727,9 +852,9 @@ class BotTab:
             text=f"{'▲' if side == 'BUY' else '▼'} {side}",
             fg=GREEN_HI if side == "BUY" else RED_HI,
         )
-        # Format prices: full decimal precision (no rounding)
-        w["entry_lbl"].config(text=f"${entry}", fg=WHITE_DIM)
-        w["current_lbl"].config(text=f"${current}", fg=WHITE_DIM)
+        fp = self._fmt_price
+        w["entry_lbl"].config(text=fp(entry), fg=WHITE_DIM)
+        w["current_lbl"].config(text=fp(current), fg=CYAN_HI)
         w["pnl_lbl"].config(
             text=f"{pnl_sign}${pnl_usd:,.2f}  ({pnl_sign}{pnl_pct:.2f}%)",
             fg=pnl_color,
@@ -740,9 +865,9 @@ class BotTab:
         w["bar_lbl"].config(text=bar_str, fg=bar_color)
 
         if sl_price is not None:
-            w["sl_lbl"].config(text=f"${sl_price}")
+            w["sl_lbl"].config(text=fp(sl_price))
         if tp_price is not None:
-            w["tp_lbl"].config(text=f"${tp_price}")
+            w["tp_lbl"].config(text=fp(tp_price))
 
         w["sell_btn"].config(state="normal")
         w["anim_lbl"].config(text="")
@@ -778,6 +903,19 @@ class BotTab:
                 self.frame.after(0, lambda: w["sell_btn"].config(text="[ ✕  FORCE SELL ]"))
 
         threading.Thread(target=_do_close, daemon=True, name="ForceClose").start()
+
+    @staticmethod
+    def _fmt_price(p: float) -> str:
+        """Format price with appropriate decimal places based on magnitude."""
+        if not p:
+            return "$0"
+        if p >= 100:
+            return f"${p:.2f}"
+        if p >= 1:
+            return f"${p:.4f}"
+        if p >= 0.01:
+            return f"${p:.6f}"
+        return f"${p:.8f}"
 
     def _pnl_bar(self, pnl_pct: float, sl_pct: float, tp_pct: float, width: int = 18) -> tuple:
         """Render a unicode block progress bar between SL and TP."""
@@ -913,6 +1051,39 @@ class BotTab:
                 self._scan_live_count += 1
                 votes_str = f"{ps.buy_votes}/{ps.total_strategies}"
                 vol_str = _fmt_volume(ps.volume_24h)
+                adx_str = f"{ps.adx:.0f}" if ps.adx else "-"
+                htf_str = "YES" if ps.htf_confirmed else "NO"
+                
+                # Format vote details compactly for live update
+                vote_str_parts = []
+                for vd in ps.vote_details[:4]:
+                    parts = vd.split("=")
+                    if len(parts) >= 2:
+                        strat_name = parts[0]
+                        rest = parts[1]
+                        if "✓BUY" in rest:
+                            signal = "✓"
+                            reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                        elif "✗SELL" in rest:
+                            signal = "✗"
+                            reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                        else:
+                            signal = "—"
+                            reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                        vote_str_parts.append(f"{strat_name[:6]}:{signal}{reason[:10]}")
+                strategies_str = "  ".join(vote_str_parts) if vote_str_parts else "scanning..."
+                
+                # Determine status/tag for live update
+                if ps.skip_reason:
+                    tag = "rejected"
+                    status = f"REJECTED: {ps.skip_reason}"
+                elif ps.buy_votes >= 2:
+                    tag = "scanning"
+                    status = "SIGNAL ▲"
+                else:
+                    tag = "scanning"
+                    status = "wait"
+                
                 iid = self._scan_tree.insert(
                     "", "end",
                     values=(
@@ -921,10 +1092,13 @@ class BotTab:
                         f"{ps.composite_score:.2f}",
                         votes_str,
                         f"{ps.avg_confidence * 100:.0f}%",
+                        adx_str,
+                        htf_str,
                         vol_str,
-                        "SIGNAL ▲",
+                        strategies_str,
+                        status,
                     ),
-                    tags=("scanning",),
+                    tags=(tag,),
                 )
                 self._scan_live_rows[ps.symbol] = iid
                 # Auto-scroll to show latest
@@ -966,15 +1140,48 @@ class BotTab:
 
         selected_symbols = {ps.symbol for ps in result.selected}
 
-        for i, ps in enumerate(result.candidates[:20]):
+        # Show all candidates (up to 30 for readability)
+        for i, ps in enumerate(result.candidates[:30]):
             if ps.symbol in selected_symbols:
                 tag = "selected"
                 status = "TRADING ✓"
+            elif ps.skip_reason:
+                tag = "rejected"
+                status = f"REJECTED: {ps.skip_reason}"
             else:
                 tag = "available"
                 status = "standby"
+            
             votes_str = f"{ps.buy_votes}/{ps.total_strategies}"
             vol_str = _fmt_volume(ps.volume_24h)
+            adx_str = f"{ps.adx:.0f}" if ps.adx else "-"
+            htf_str = "YES" if ps.htf_confirmed else "NO"
+            
+            # Format vote details compactly: "Supertrend=✓BUY[bullish] | Hull=✗SELL[bearish] | ..."
+            # Only show first 4 strategies to fit in column
+            vote_str_parts = []
+            for vd in ps.vote_details[:4]:
+                # Compact format: remove confidence %, keep only strategy name and reason
+                parts = vd.split("=")
+                if len(parts) >= 2:
+                    strat_name = parts[0]
+                    rest = parts[1]
+                    # Extract signal type and reason
+                    if "✓BUY" in rest:
+                        signal = "✓"
+                        reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                    elif "✗SELL" in rest:
+                        signal = "✗"
+                        reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                    else:
+                        signal = "—"
+                        reason = rest.split("[")[-1].rstrip("]") if "[" in rest else ""
+                    vote_str_parts.append(f"{strat_name[:6]}:{signal}{reason[:10]}")
+            
+            strategies_str = "  ".join(vote_str_parts) if vote_str_parts else "no data"
+            if len(ps.vote_details) > 4:
+                strategies_str += f" ...(+{len(ps.vote_details) - 4})"
+            
             self._scan_tree.insert(
                 "", "end",
                 values=(
@@ -983,7 +1190,10 @@ class BotTab:
                     f"{ps.composite_score:.2f}",
                     votes_str,
                     f"{ps.avg_confidence * 100:.0f}%",
+                    adx_str,
+                    htf_str,
                     vol_str,
+                    strategies_str,
                     status,
                 ),
                 tags=(tag,),
@@ -995,7 +1205,7 @@ class BotTab:
                 f"Last scan: {ts}  |  "
                 f"{result.total_scanned} checked  |  "
                 f"{len(result.candidates)} signals found  |  "
-                f"{len(result.selected)} trading  |  "
+                f"top {len(result.selected)} queued (3 open max)  |  "
                 f"{result.scan_duration_sec:.1f}s"
             ),
             fg=GREEN_MID,
