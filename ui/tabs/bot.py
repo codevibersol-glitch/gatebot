@@ -652,7 +652,7 @@ class BotTab:
 
             # 1. Fetch FUTURES positions using SAME method as bot loop (CCXT)
             try:
-                futures_positions = self.exchange.fetch_positions(params={"settle": "usdt"})
+                futures_positions = self.exchange.fetch_positions({"settle": "usdt"})
                 for pos in futures_positions:
                     # CCXT format: contracts, entryPrice, unrealizedPnl
                     size = float(pos.get("contracts") or 0)

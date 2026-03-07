@@ -679,7 +679,7 @@ class ExchangeWrapper:
             logger.error(f"fetch_spot_traces traceback: {traceback.format_exc()}")
             return []
 
-    def fetch_positions(self) -> list:
+    def fetch_positions(self, params: dict = None) -> list:
         """
         Fetch all open positions from Gate.io futures with REAL PnL data.
         Returns list of position dicts with unrealized_pnl, realised_pnl, etc.
@@ -690,7 +690,8 @@ class ExchangeWrapper:
         # Use CCXT with proper params for Gate.io futures
         try:
             # Gate.io requires settle parameter for futures
-            positions = self.exchange.fetch_positions(params={"settle": "usdt"})
+            fetch_params = params or {"settle": "usdt"}
+            positions = self.exchange.fetch_positions(params=fetch_params)
             
             result = []
             for p in (positions or []):
