@@ -172,12 +172,24 @@ class ExchangeWrapper:
             # Initialize gate-api SDK for futures operations (works with unified accounts)
             if GATE_API_AVAILABLE and not testnet:
                 try:
-                    # gate-api SDK v2+ format
+                    # gate-api SDK v2+ format with proper authentication
                     gc = gate_api.Configuration()
                     gc.host = "https://api.gateio.ws/api/v4"
-                    gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
+                    gc.api_key["apiv4id"] = api_key
+                    gc.api_key["apiv4secret"] = api_secret
+                    
+                    # Create FuturesApi instance
                     self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
                     logger.info("✓ gate-api FuturesApi SDK initialized (unified account support)")
+                    
+                    # Test the connection
+                    try:
+                        contracts = self._futures_api.list_futures_contracts(settle="usdt", limit=1)
+                        logger.debug(f"gate-api SDK test successful - got {len(contracts) if contracts else 0} contracts")
+                    except Exception as test_err:
+                        logger.warning(f"gate-api SDK test failed: {test_err}")
+                        self._futures_api = None
+                        
                 except Exception as e:
                     logger.warning(f"gate-api SDK init failed: {e}")
                     self._futures_api = None
@@ -1064,6 +1076,7 @@ class ExchangeWrapper:
                 
                 # Use gate-api SDK (works for unified accounts)
                 if self._futures_api:
+                    # For unified accounts, use update_position_leverage endpoint
                     self._futures_api.update_position_leverage(
                         settle="usdt",
                         contract=contract,
@@ -1072,14 +1085,55 @@ class ExchangeWrapper:
                     logger.info(f"✓ Set {leverage}x leverage for {contract} via gate-api")
                     return True
                 else:
-                    # Fallback to CCXT
+                    # Fallback to CCXT unified API
                     self.exchange.set_leverage(leverage, symbol)
                     logger.info(f"✓ Set {leverage}x leverage for {symbol} via CCXT")
                     return True
                     
             except Exception as e:
                 logger.error(f"set_leverage failed: {e}")
-                return False
+                # Fallback: Try direct HTTP request
+                try:
+                    import requests
+                    import time
+                    import hashlib
+                    import hmac
+                    
+                    contract = self._ccxt_to_contract(symbol)
+                    url = f"https://api.gateio.ws/api/v4/futures/usdt/positions/{contract}/leverage"
+                    
+                    timestamp = str(int(time.time()))
+                    message = f"PUT\n{url}\n\n{timestamp}\nleverage={leverage}"
+                    signature = hmac.new(
+                        self._api_secret.encode('utf-8'),
+                        message.encode('utf-8'),
+                        hashlib.sha512
+                    ).hexdigest()
+                    
+                    headers = {
+                        "KEY": self._api_key,
+                        "Timestamp": timestamp,
+                        "SIGN": signature,
+                        "Content-Type": "application/json"
+                    }
+                    
+                    response = requests.put(
+                        url,
+                        headers=headers,
+                        json={"leverage": str(leverage)},
+                        timeout=10
+                    )
+                    
+                    if response.status_code == 200:
+                        logger.info(f"✓ Set {leverage}x leverage for {contract} via direct HTTP")
+                        return True
+                    else:
+                        logger.error(f"set_leverage HTTP failed: {response.status_code} - {response.text}")
+                        return False
+                        
+                except Exception as http_err:
+                    logger.error(f"set_leverage HTTP fallback failed: {http_err}")
+                    return False
 
     def get_max_leverage(self, symbol: str) -> int:
         """Get maximum allowed leverage for symbol."""
