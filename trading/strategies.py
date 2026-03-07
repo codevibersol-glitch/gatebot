@@ -325,32 +325,39 @@ class SupertrendStrategy(BaseStrategy):
 
     def signal(self, df: pd.DataFrame) -> dict:
         if len(df) < self.period + 2:
-            return {"action": None, "atr_stop": None, "confidence": 0.0}
-        
-        supertrend, direction = ind.supertrend(df["high"], df["low"], df["close"], 
+            return {"action": None, "atr_stop": None, "confidence": 0.0, "reason": "insufficient_data"}
+
+        supertrend, direction = ind.supertrend(df["high"], df["low"], df["close"],
                                                 self.period, self.multiplier)
         close = df["close"]
-        
+
         action = None
+        reason = "no_signal"
         confidence = 0.5
-        
+
         # Direction change
         if direction.iloc[-2] == -1 and direction.iloc[-1] == 1:
             action = "buy"
+            reason = "bullish_reversal"
             confidence = 0.7
         elif direction.iloc[-2] == 1 and direction.iloc[-1] == -1:
             action = "sell"
+            reason = "bearish_reversal"
             confidence = 0.7
-        
-        # Price position relative to Supertrend
-        if close.iloc[-1] > supertrend.iloc[-1] and direction.iloc[-1] == 1:
+
+        # Price position relative to Supertrend (only if no direction-change signal above)
+        elif close.iloc[-1] > supertrend.iloc[-1] and direction.iloc[-1] == 1:
             action = "buy"
+            reason = "above_supertrend_bullish"
             confidence = 0.6
         elif close.iloc[-1] < supertrend.iloc[-1] and direction.iloc[-1] == -1:
             action = "sell"
+            reason = "below_supertrend_bearish"
             confidence = 0.6
-        
-        return {"action": action, "atr_stop": float(supertrend.iloc[-1]), "confidence": confidence}
+        else:
+            reason = f"sideways_dir={direction.iloc[-1]}"
+
+        return {"action": action, "atr_stop": float(supertrend.iloc[-1]), "confidence": confidence, "reason": reason}
 
 
 class HullMAStrategy(BaseStrategy):
@@ -364,35 +371,42 @@ class HullMAStrategy(BaseStrategy):
 
     def signal(self, df: pd.DataFrame) -> dict:
         if len(df) < self.period * 2:
-            return {"action": None, "atr_stop": None, "confidence": 0.0}
-        
+            return {"action": None, "atr_stop": None, "confidence": 0.0, "reason": "insufficient_data"}
+
         close = df["close"]
         hma = ind.hull_ma(close, self.period)
-        
+
         # HMA slope
         hma_slope = hma.iloc[-1] - hma.iloc[-2]
         hma_slope_prev = hma.iloc[-2] - hma.iloc[-3]
-        
+
         action = None
+        reason = "no_signal"
         confidence = 0.5
-        
+
         # Slope change
         if hma_slope_prev <= 0 and hma_slope > 0:
             action = "buy"
+            reason = "hma_bullish_reversal"
             confidence = 0.65
         elif hma_slope_prev >= 0 and hma_slope < 0:
             action = "sell"
+            reason = "hma_bearish_reversal"
             confidence = 0.65
-        
-        # Price vs HMA
-        if close.iloc[-1] > hma.iloc[-1] and hma_slope > 0:
+
+        # Price vs HMA (only if no slope-change signal above)
+        elif close.iloc[-1] > hma.iloc[-1] and hma_slope > 0:
             action = "buy"
+            reason = "above_hma_bullish"
             confidence = 0.6
         elif close.iloc[-1] < hma.iloc[-1] and hma_slope < 0:
             action = "sell"
+            reason = "below_hma_bearish"
             confidence = 0.6
-        
-        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence}
+        else:
+            reason = f"hma_slope={hma_slope:.4f}"
+
+        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence, "reason": reason}
 
 
 class VWAPStrategy(BaseStrategy):
@@ -492,30 +506,37 @@ class STCStrategy(BaseStrategy):
 
     def signal(self, df: pd.DataFrame) -> dict:
         if len(df) < self.slow + self.cycle * 2:
-            return {"action": None, "atr_stop": None, "confidence": 0.0}
-        
+            return {"action": None, "atr_stop": None, "confidence": 0.0, "reason": "insufficient_data"}
+
         stc = ind.stc(df["close"], self.fast, self.slow, self.cycle)
-        
+
         action = None
+        reason = "no_signal"
         confidence = 0.5
-        
+
         # STC crosses
         if float(stc.iloc[-2]) < 25 and float(stc.iloc[-1]) >= 25:
             action = "buy"
+            reason = "stc_cross_above_25"
             confidence = 0.75
         elif float(stc.iloc[-2]) > 75 and float(stc.iloc[-1]) <= 75:
             action = "sell"
+            reason = "stc_cross_below_75"
             confidence = 0.75
-        
-        # Trend confirmation
-        if float(stc.iloc[-1]) > 50 and float(stc.iloc[-1]) > float(stc.iloc[-2]):
+
+        # Trend confirmation (only if no crossover signal above)
+        elif float(stc.iloc[-1]) > 50 and float(stc.iloc[-1]) > float(stc.iloc[-2]):
             action = "buy"
+            reason = "stc_bullish_trend"
             confidence = 0.6
         elif float(stc.iloc[-1]) < 50 and float(stc.iloc[-1]) < float(stc.iloc[-2]):
             action = "sell"
+            reason = "stc_bearish_trend"
             confidence = 0.6
-        
-        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence}
+        else:
+            reason = f"stc_neutral={float(stc.iloc[-1]):.1f}"
+
+        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence, "reason": reason}
 
 
 class EMARibbonStrategy(BaseStrategy):
@@ -531,37 +552,52 @@ class EMARibbonStrategy(BaseStrategy):
 
     def signal(self, df: pd.DataFrame) -> dict:
         if len(df) < self.long + 2:
-            return {"action": None, "atr_stop": None, "confidence": 0.0}
-        
+            return {"action": None, "atr_stop": None, "confidence": 0.0, "reason": "insufficient_data"}
+
         close = df["close"]
         ema_short = ind.ema(close, self.short)
         ema_medium = ind.ema(close, self.medium)
         ema_long = ind.ema(close, self.long)
-        
+
         action = None
+        reason = "no_signal"
         confidence = 0.5
-        
+
         # Bullish alignment: short > medium > long
         if (ema_short.iloc[-1] > ema_medium.iloc[-1] > ema_long.iloc[-1] and
             ema_short.iloc[-2] <= ema_medium.iloc[-2]):
             action = "buy"
+            reason = "ribbon_bullish_alignment"
             confidence = 0.75
-        
+
         # Bearish alignment: short < medium < long
         elif (ema_short.iloc[-1] < ema_medium.iloc[-1] < ema_long.iloc[-1] and
               ema_short.iloc[-2] >= ema_medium.iloc[-2]):
             action = "sell"
+            reason = "ribbon_bearish_alignment"
             confidence = 0.75
-        
+
         # Simple crossover
         elif self._crosses_above(ema_short, ema_long):
             action = "buy"
+            reason = "ribbon_cross_above"
             confidence = 0.6
         elif self._crosses_below(ema_short, ema_long):
             action = "sell"
+            reason = "ribbon_cross_below"
             confidence = 0.6
-        
-        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence}
+        else:
+            # Show ribbon state
+            aligned_bull = ema_short.iloc[-1] > ema_medium.iloc[-1] > ema_long.iloc[-1]
+            aligned_bear = ema_short.iloc[-1] < ema_medium.iloc[-1] < ema_long.iloc[-1]
+            if aligned_bull:
+                reason = "ribbon_bullish_no_trigger"
+            elif aligned_bear:
+                reason = "ribbon_bearish_no_trigger"
+            else:
+                reason = "ribbon_mixed"
+
+        return {"action": action, "atr_stop": self._atr_stop(df), "confidence": confidence, "reason": reason}
 
 
 # ──────────────────────────────────────────────────────────────────────
