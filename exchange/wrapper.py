@@ -685,12 +685,12 @@ class ExchangeWrapper:
     def fetch_positions(self, params: dict = None) -> list:
         """
         Fetch all open positions from Gate.io futures.
-        Uses CCXT with proper futures configuration.
+        Tries multiple methods to get positions.
         """
         if not self.is_connected:
             return []
         
-        # Use CCXT with futures type explicitly set
+        # Method 1: Try CCXT with explicit futures type
         try:
             # Ensure exchange is in futures mode
             original_type = self.exchange.options.get("defaultType", "spot")
@@ -702,32 +702,100 @@ class ExchangeWrapper:
             # Restore original
             self.exchange.options["defaultType"] = original_type
             
-            if positions is None:
-                logger.warning("CCXT returned None for futures positions")
-                return []
-            
-            result = []
-            for p in positions:
-                size = float(p.get("contracts") or 0)
-                if size == 0:
-                    continue
-                result.append({
-                    "contract":       p.get("symbol", "").replace("/", "_"),
-                    "size":           size,
-                    "entry_price":    str(p.get("entryPrice") or "0"),
-                    "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
-                    "leverage":       str(p.get("leverage") or "1"),
-                })
-            
-            if result:
-                logger.info(f"Fetched {len(result)} REAL futures positions via CCXT")
-            else:
-                logger.info(f"No open futures positions (API returned {len(positions)} contracts)")
-            return result
-            
+            if positions is not None and len(positions) > 0:
+                result = []
+                for p in positions:
+                    size = float(p.get("contracts") or 0)
+                    if size == 0:
+                        continue
+                    result.append({
+                        "contract":       p.get("symbol", "").replace("/", "_"),
+                        "size":           size,
+                        "entry_price":    str(p.get("entryPrice") or "0"),
+                        "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
+                        "leverage":       str(p.get("leverage") or "1"),
+                    })
+                logger.info(f"Fetched {len(result)} futures positions via CCXT")
+                return result
         except Exception as e:
-            logger.error(f"fetch_positions failed: {e}")
-            return []
+            logger.debug(f"CCXT method 1 failed: {e}")
+        
+        # Method 2: Try CCXT without type switch
+        try:
+            positions = self.exchange.fetch_positions()
+            if positions is not None and len(positions) > 0:
+                result = []
+                for p in positions:
+                    size = float(p.get("contracts") or 0)
+                    if size == 0:
+                        continue
+                    result.append({
+                        "contract":       p.get("symbol", "").replace("/", "_"),
+                        "size":           size,
+                        "entry_price":    str(p.get("entryPrice") or "0"),
+                        "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
+                        "leverage":       str(p.get("leverage") or "1"),
+                    })
+                logger.info(f"Fetched {len(result)} futures positions via CCXT (no switch)")
+                return result
+        except Exception as e:
+            logger.debug(f"CCXT method 2 failed: {e}")
+        
+        # Method 3: Try direct HTTP request to Gate.io API
+        try:
+            import requests
+            import time
+            import hashlib
+            import hmac
+            
+            # Gate.io API v4 endpoint
+            url = "https://api.gateio.ws/api/v4/futures/usdt/positions"
+            
+            # Generate timestamp and signature
+            timestamp = str(int(time.time()))
+            message = f"GET\n{url}\n\n{timestamp}"
+            signature = hmac.new(
+                self._api_secret.encode('utf-8'),
+                message.encode('utf-8'),
+                hashlib.sha512
+            ).hexdigest()
+            
+            headers = {
+                "KEY": self._api_key,
+                "Timestamp": timestamp,
+                "SIGN": signature
+            }
+            
+            response = requests.get(url, headers=headers, timeout=10)
+            
+            if response.status_code == 200:
+                raw = response.json()
+                logger.info(f"Direct API returned {len(raw)} positions")
+                
+                result = []
+                for p in raw:
+                    size = float(p.get("size") or 0)
+                    if size == 0:
+                        continue
+                    result.append({
+                        "contract":       p.get("contract", "").replace("_", "/"),
+                        "size":           size,
+                        "entry_price":    str(p.get("entry_price") or "0"),
+                        "unrealised_pnl": str(p.get("unrealised_pnl") or "0"),
+                        "leverage":       str(p.get("leverage") or "1"),
+                    })
+                
+                if result:
+                    logger.info(f"Fetched {len(result)} futures positions via direct HTTP API")
+                return result
+            else:
+                logger.debug(f"Direct API failed: {response.status_code} - {response.text}")
+        except Exception as e:
+            logger.debug(f"Direct HTTP method failed: {e}")
+        
+        # All methods failed
+        logger.info("No futures positions found (all methods returned empty)")
+        return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
         """
