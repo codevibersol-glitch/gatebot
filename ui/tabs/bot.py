@@ -198,8 +198,13 @@ class BotTab:
             selectcolor=BG_INPUT, font=(MONO, 9), relief="flat",
         ).pack(side="left", padx=(14, 0))
 
+        # F12 thread monitor
+        self.frame.bind('<F12>', lambda e: self._show_threads())
+        
         tk.Label(ctrl, text="· FUTURES / USDT PERPETUALS",
                  fg=GREEN_DIM, bg=BG_PANEL, font=(MONO, 8)).pack(side="right", padx=4)
+        tk.Label(ctrl, text="· F12=THREADS",
+                 fg=YELLOW_HI, bg=BG_PANEL, font=(MONO, 8, "bold")).pack(side="right", padx=4)
 
     # ── [B] Scan results treeview ─────────────────────────────────────────
 
@@ -1421,6 +1426,14 @@ class BotTab:
     def _start_clock(self) -> None:
         self._tick_status()
 
+    def _show_threads(self) -> None:
+        """Show all active threads in log."""
+        import threading
+        self._emit_log("=== ACTIVE THREADS ===")
+        for t in threading.enumerate():
+            self._emit_log(f"  {t.name:35s} daemon={t.daemon} alive={t.is_alive()}")
+        self._emit_log(f"Total: {threading.active_count()} threads")
+    
     def _tick_status(self) -> None:
         try:
             if self._is_running and self._start_time:
