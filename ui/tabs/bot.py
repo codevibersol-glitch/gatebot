@@ -146,12 +146,6 @@ class BotTab:
         _lbl(params, "TP %")
         self._tp_entry = _entry(params, str(config.AUTO_DEFAULT_TP_PCT), width=5)
 
-        _lbl(params, "MARKET")
-        self._market_var = tk.StringVar(value="SPOT")
-        ttk.Combobox(params, textvariable=self._market_var,
-                     values=["SPOT", "FUTURES"], width=8,
-                     state="readonly", font=FONT_MONO).pack(side="left", padx=(0, 4))
-
         _lbl(params, "LEVERAGE")
         self._leverage_entry = _entry(params, str(config.AUTO_DEFAULT_LEVERAGE), width=4)
 
@@ -164,10 +158,11 @@ class BotTab:
                      values=vol_options, width=5,
                      state="readonly", font=FONT_MONO).pack(side="left", padx=(0, 4))
 
-        tk.Label(params, text="(futures only)", fg=GREEN_DIM, bg=BG_PANEL,
-                 font=(MONO, 7)).pack(side="left", padx=(6, 0))
+        tk.Label(params, text="FUTURES USDT ONLY", fg=GREEN_HI, bg=BG_PANEL,
+                 font=(MONO, 8, "bold")).pack(side="left", padx=(10, 0))
 
-        # kept for compat (not displayed)
+        # Hidden - for compatibility
+        self._market_var = tk.StringVar(value="FUTURES")
         self._maxpos_lbl = tk.Label(params, text="", bg=BG_PANEL)
         self._leverage_hint = tk.Label(params, text="", bg=BG_PANEL)
 
@@ -495,18 +490,9 @@ class BotTab:
         self._win_count = 0
         self._loss_count = 0
 
-        # Capture market type + leverage before spawning threads
-        self._market_type = self._market_var.get().lower()   # "spot" or "futures"
-        
-        # AUTO-DETECT: If exchange is connected as futures, force futures mode
-        exchange_mode = getattr(self.exchange, 'product_type', 'spot')
-        if exchange_mode == 'futures_usdt':
-            self._market_type = 'futures'
-            self._market_var.set("FUTURES")
-            self._emit_log("[SCAN] Auto-detected FUTURES mode from exchange connection")
-        elif exchange_mode == 'spot':
-            self._market_type = 'spot'
-            self._emit_log("[SCAN] Using SPOT mode from exchange connection")
+        # FUTURES_USDT ONLY - hardcoded
+        self._market_type = 'futures'
+        self._market_var.set("FUTURES")
         
         try:
             self._leverage = int(self._leverage_entry.get())
@@ -521,7 +507,7 @@ class BotTab:
             exchange=self.exchange,
             gui_queue=self.gui_queue,
             min_volume=min_vol,
-            market_type=self._market_type,
+            market_type='futures',  # FUTURES ONLY
             confirm_tf=confirm_tf,
         )
 

@@ -78,8 +78,8 @@ class AuthTab:
 
         # Note: FUTURES ONLY
         tk.Label(
-            col, text="ℹ FUTURES ONLY: Trading USDT perpetuals",
-            fg=GREEN_DIM, bg=BG, font=FONT_SMALL
+            col, text="ℹ FUTURES USDT ONLY",
+            fg=GREEN_HI, bg=BG, font=("Courier", 9, "bold")
         ).pack(pady=(8, 0))
 
         # API Key
