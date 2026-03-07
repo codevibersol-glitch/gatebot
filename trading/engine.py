@@ -215,9 +215,21 @@ class BotEngine:
             self._emit_log(f"[ERROR] force_close: cannot determine price for {symbol}")
             return
 
+        # Dust check — can't sell below exchange minimum
+        if qty_to_sell * price < 2.0:
+            self._emit_log(f"[DUST] force_close: {symbol} ${qty_to_sell * price:.4f} is dust — discarding")
+            if pos is not None:
+                del self._positions[symbol]
+            try:
+                self.gui_queue.put_nowait({"type": "position_update",
+                                           "data": {"symbol": symbol, "closed": True}})
+            except Exception:
+                pass
+            return
+
         self._emit_log(f"[FORCE SELL] Selling {qty_to_sell} {base} @ ~${price:.4f}")
         params = {
-            "clientOrderId": f"{symbol.replace('/', '')}_close_{int(time.time())}",
+            "clientOrderId": f"{symbol.replace('/', '').replace(':', '')}_close_{int(time.time())}",
             "type": "market",
             "account_type": "spot",
         }
@@ -476,7 +488,33 @@ class BotEngine:
         # Send initial position summary after startup
         self._last_summary_time = time.time() - self._summary_interval  # Send first summary soon
 
+        _last_cycle_wall = time.time()
+        _SLEEP_GAP_THRESHOLD = 90  # seconds — if gap > this, assume computer slept
+
         while not self._stop_event.is_set():
+            # ── Sleep/wake detection ──────────────────────────────────────
+            now = time.time()
+            gap = now - _last_cycle_wall
+            if gap > _SLEEP_GAP_THRESHOLD:
+                self._emit_log(
+                    f"⏰ [WAKE] Detected {gap:.0f}s gap — computer may have slept. "
+                    f"Re-syncing positions from exchange..."
+                )
+                # Clear stale local state and re-recover from exchange
+                stale = list(self._positions.keys())
+                self._positions.clear()
+                for sym in stale:
+                    try:
+                        self.gui_queue.put_nowait({
+                            "type": "position_update",
+                            "data": {"symbol": sym, "closed": True},
+                        })
+                    except Exception:
+                        pass
+                self._recover_positions()
+            _last_cycle_wall = now
+            # ─────────────────────────────────────────────────────────────
+
             # Snapshot configs under lock so update_configs() is thread-safe
             with self._config_lock:
                 configs_snapshot = list(self._configs)
@@ -492,6 +530,33 @@ class BotEngine:
                             price_map[sym] = p
                 except Exception as e:
                     logger.debug(f"Batch ticker fetch failed: {e}")
+
+            # CRITICAL: Check exits for ALL open positions FIRST (before new entries)
+            for symbol, pos in list(self._positions.items()):
+                current_price = price_map.get(symbol)
+                if not current_price:
+                    # Fetch current price if not in batch
+                    try:
+                        ticker = self.exchange.fetch_ticker(symbol)
+                        current_price = float(ticker.get("last") or 0)
+                    except Exception:
+                        continue
+                if current_price:
+                    # Find matching config or use defaults
+                    matching_cfg = next((c for c in configs_snapshot if c.symbol == symbol), None)
+                    if matching_cfg:
+                        self._check_exits(matching_cfg, current_price)
+                    else:
+                        # No config — create temp config with defaults for exit check
+                        temp_cfg = BotConfig(
+                            symbol=symbol,
+                            stop_loss_pct=2.0,
+                            take_profit_pct=1.5,
+                            trailing_stop=True,
+                            trailing_pct=1.5,
+                            product_type="spot",
+                        )
+                        self._check_exits(temp_cfg, current_price)
 
             for cfg in configs_snapshot:
                 if self._stop_event.is_set():
@@ -566,8 +631,9 @@ class BotEngine:
                 total_value += current_value
                 total_cost_basis += cost_basis
                 
-                # Verify position against exchange (for spot)
-                if self.exchange.product_type == "spot":
+                # Verify position against exchange (spot symbols only)
+                is_spot_symbol = ":USDT" not in symbol and ":USD" not in symbol
+                if is_spot_symbol:
                     verification = self.exchange.verify_spot_position(symbol, pos.qty, avg_cost)
                     if not verification.get('matches', True):
                         diff_pct = verification.get('difference_pct', 0)
@@ -674,6 +740,24 @@ class BotEngine:
             if not current_price:
                 logger.warning(f"_execute_cycle: no price for {symbol}, skipping exit check")
                 return
+
+            # ── Dust gate: drop unsellable positions immediately ──────────
+            if current_price and pos.qty * current_price < 2.0:
+                self._emit_log(
+                    f"[DUST] {symbol}: ${pos.qty * current_price:.4f} (qty={pos.qty}) "
+                    f"is below $2 — discarding slot"
+                )
+                del self._positions[symbol]
+                try:
+                    self.gui_queue.put_nowait({
+                        "type": "position_update",
+                        "data": {"symbol": symbol, "closed": True},
+                    })
+                except Exception:
+                    pass
+                return
+            # ─────────────────────────────────────────────────────────────
+
             self._emit_log(
                 f"[POS] {symbol} {pos.side.upper()} @ ${pos.entry_price:.4f} | "
                 f"PnL: {'+' if pos.pnl_usd >= 0 else ''}{pos.pnl_usd:.2f} USD"
@@ -726,10 +810,14 @@ class BotEngine:
                         current_price = 0.0
                     if not current_price:
                         current_price = float(df["close"].iloc[-1])
+                    notional = base_qty * current_price
+                    # Skip dust (below $2) — unsellable, don't track
+                    if notional < 2.0:
+                        self._emit_log(f"[DUST] {symbol}: ${notional:.4f} balance ignored (< $2)")
+                        return
                     entry_price = current_price  # best guess without trade history
                     sl_price = current_price * (1 - cfg.stop_loss_pct / 100)
                     tp_price = current_price * (1 + cfg.take_profit_pct / 100)
-                    notional = base_qty * entry_price
                     recovered_pos = Position(
                         symbol=symbol,
                         side="buy",
@@ -824,7 +912,7 @@ class BotEngine:
 
         # Place order (LIVE ONLY)
         params = {
-            "clientOrderId": f"{symbol.replace('/', '')}_{int(time.time())}",
+            "clientOrderId": f"{symbol.replace('/', '').replace(':', '')}_{int(time.time())}",
         }
         if cfg.product_type != "spot":
             params["reduceOnly"] = False
@@ -962,6 +1050,8 @@ class BotEngine:
         """Close position and record result."""
         # For spot: fetch actual free balance — fees are deducted in base token,
         # so pos.qty is often larger than what we actually hold.
+        DUST_USD = 2.0  # positions below this value are unsellable dust — just discard
+
         if cfg.product_type == "spot" and qty_override is None:
             base = pos.symbol.split("/")[0]
             try:
@@ -970,10 +1060,27 @@ class BotEngine:
                 if qty <= 0:
                     logger.warning(f"_close_position: No {base} free balance — already sold?")
                     del self._positions[pos.symbol]
+                    self.gui_queue.put_nowait({"type": "position_update",
+                                               "data": {"symbol": pos.symbol, "closed": True}})
                     return
             except Exception as e:
                 logger.error(f"_close_position: Could not fetch balance for {base}: {e}")
                 qty = pos.qty  # fall back to recorded qty
+
+        # Dust check — if notional < $2, the order will always fail minimum size validation.
+        # Discard the position and free the slot rather than looping forever.
+        notional_check = qty * exit_price
+        if notional_check < DUST_USD:
+            self._emit_log(
+                f"[DUST] {pos.symbol}: ${notional_check:.4f} is below ${DUST_USD} minimum — discarding"
+            )
+            del self._positions[pos.symbol]
+            try:
+                self.gui_queue.put_nowait({"type": "position_update",
+                                           "data": {"symbol": pos.symbol, "closed": True}})
+            except Exception:
+                pass
+            return
         else:
             qty = qty_override if qty_override is not None else pos.qty
 
@@ -986,7 +1093,7 @@ class BotEngine:
         close_side = "sell" if pos.side == "buy" else "buy"
 
         params = {
-            "clientOrderId": f"{pos.symbol.replace('/', '')}_close_{int(time.time())}",
+            "clientOrderId": f"{pos.symbol.replace('/', '').replace(':', '').replace(':', '')}_close_{int(time.time())}",
         }
 
         # Only add reduceOnly for futures
@@ -1097,8 +1204,8 @@ class BotEngine:
 
         # Get market info for validation
         market_info = self.exchange.get_market_info(cfg.symbol)
-        min_cost = market_info.get("min_cost", 1.0)
-        min_amount = market_info.get("min_amount", 0.0)
+        min_cost = market_info.get("min_cost") or 1.0
+        min_amount = market_info.get("min_amount") or 0.0
 
         # Ensure minimum order size
         if notional < min_cost:
@@ -1111,17 +1218,23 @@ class BotEngine:
         # Calculate quantity
         qty = notional / current_price
 
+        # For futures: convert to integer contract count
+        is_futures = ":USDT" in cfg.symbol or ":USD" in cfg.symbol
+        if is_futures:
+            contract_size = self.exchange.get_market_info(cfg.symbol).get("contract_size") or 1.0
+            qty = max(1, int(qty / contract_size))
+            notional = qty * contract_size * current_price
+
         # Ensure minimum amount
         if qty < min_amount:
             self._emit_log(f"⚠️ {cfg.symbol}: Qty {qty} < min {min_amount}")
             return 0.0, 0.0
 
-        # No rounding - use full precision
-        # Recalculate notional
-        notional = qty * current_price
+        if not is_futures:
+            notional = qty * current_price
 
         # Apply leverage for futures
-        if cfg.product_type != "spot" and cfg.use_leverage:
+        if is_futures and cfg.use_leverage:
             notional *= cfg.leverage
 
         return qty, notional
