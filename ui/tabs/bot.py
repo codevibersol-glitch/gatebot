@@ -651,13 +651,13 @@ class BotTab:
             # Fetch FUTURES positions using CCXT (same as fetch_positions)
             try:
                 # Ensure futures mode
-                original_type = self.exchange.options.get("defaultType", "spot")
-                self.exchange.options["defaultType"] = "futures_usdt"
+                original_type = self.exchange.exchange.options.get("defaultType", "spot")
+                self.exchange.exchange.options["defaultType"] = "futures_usdt"
                 
                 positions = self.exchange.fetch_positions()
                 
                 # Restore
-                self.exchange.options["defaultType"] = original_type
+                self.exchange.exchange.options["defaultType"] = original_type
                 
                 if positions:
                     for p in positions:
