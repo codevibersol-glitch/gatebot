@@ -12,6 +12,9 @@ import logging
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
+import requests
+import hashlib
+import hmac
 
 from gatebot.exchange.wrapper import ExchangeWrapper
 from gatebot.trading.engine import BotEngine, BotConfig
@@ -622,11 +625,6 @@ class BotTab:
                 if tick % 5 == 1:
                     try:
                         # Use direct HTTP API for unified accounts (more reliable)
-                        import requests
-                        import time
-                        import hashlib
-                        import hmac
-                        
                         parts = symbol.split("/", 1)
                         gate_contract = f"{parts[0]}_{parts[1].split(':')[0]}" if "/" in symbol else symbol.replace("/", "_")
                         
