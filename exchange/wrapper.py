@@ -687,24 +687,49 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         
-        # Use CCXT with proper params for Gate.io futures
+        # Method 1: Try unified account API (for unified accounts)
         try:
-            # Gate.io requires settle parameter for futures
+            logger.info("[DEBUG] Trying unified account positions API...")
+            
+            # For unified accounts, use portfolio margin API
+            response = self.exchange.privateGetPortfolioMarginPositions()
+            logger.info(f"[DEBUG] Unified API returned: {type(response)}, len={len(response) if response else 0}")
+            
+            result = []
+            for p in (response or []):
+                size = float(p.get("size") or 0)
+                if size == 0:
+                    continue
+                result.append({
+                    "contract":       p.get("market", "").replace("_", "/"),
+                    "size":           size,
+                    "entry_price":    str(p.get("entry_price") or "0"),
+                    "unrealised_pnl": str(p.get("unrealised_pnl") or "0"),
+                    "leverage":       str(p.get("leverage") or "1"),
+                })
+            
+            if result:
+                logger.info(f"Fetched {len(result)} REAL futures positions via unified API")
+                return result
+            else:
+                logger.info("No positions in unified account")
+                
+        except (AttributeError, Exception) as e:
+            logger.debug(f"Unified API not available: {e}")
+        
+        # Method 2: Try CCXT standard fetch_positions
+        try:
+            logger.info("[DEBUG] Trying CCXT fetch_positions...")
             fetch_params = params or {"settle": "usdt"}
-            logger.info(f"[DEBUG] Calling CCXT fetch_positions with params={fetch_params}")
-            
             positions = self.exchange.fetch_positions(params=fetch_params)
-            logger.info(f"[DEBUG] CCXT returned: {type(positions)}, len={len(positions) if positions is not None else 'None'}")
             
-            # Handle None response
             if positions is None:
-                logger.warning("CCXT fetch_positions returned None - API may have failed")
+                logger.warning("CCXT returned None")
                 return []
             
             result = []
             for p in positions:
                 size = float(p.get("contracts") or 0)
-                # CRITICAL: Filter out zero-size positions (not real positions)
                 if size == 0:
                     continue
                 result.append({
@@ -716,15 +741,11 @@ class ExchangeWrapper:
                 })
             
             if result:
-                logger.info(f"Fetched {len(result)} REAL futures positions (filtered from {len(positions)} total)")
-            else:
-                logger.info(f"No open futures positions found (API returned {len(positions)} contracts, all with size=0)")
+                logger.info(f"Fetched {len(result)} REAL futures positions via CCXT")
             return result
             
         except Exception as e:
-            logger.error(f"fetch_positions failed: {e}")
-            import traceback
-            logger.error(f"Traceback: {traceback.format_exc()}")
+            logger.error(f"All methods failed: {e}")
             return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
