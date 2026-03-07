@@ -691,10 +691,18 @@ class ExchangeWrapper:
         try:
             # Gate.io requires settle parameter for futures
             fetch_params = params or {"settle": "usdt"}
+            logger.info(f"[DEBUG] Calling CCXT fetch_positions with params={fetch_params}")
+            
             positions = self.exchange.fetch_positions(params=fetch_params)
+            logger.info(f"[DEBUG] CCXT returned: {type(positions)}, len={len(positions) if positions is not None else 'None'}")
+            
+            # Handle None response
+            if positions is None:
+                logger.warning("CCXT fetch_positions returned None - API may have failed")
+                return []
             
             result = []
-            for p in (positions or []):
+            for p in positions:
                 size = float(p.get("contracts") or 0)
                 # CRITICAL: Filter out zero-size positions (not real positions)
                 if size == 0:
@@ -708,13 +716,15 @@ class ExchangeWrapper:
                 })
             
             if result:
-                logger.info(f"Fetched {len(result)} REAL futures positions (filtered from {len(positions) if positions else 0} total)")
+                logger.info(f"Fetched {len(result)} REAL futures positions (filtered from {len(positions)} total)")
             else:
-                logger.info(f"No open futures positions found (API returned {len(positions) if positions else 0} contracts, all with size=0)")
+                logger.info(f"No open futures positions found (API returned {len(positions)} contracts, all with size=0)")
             return result
             
         except Exception as e:
             logger.error(f"fetch_positions failed: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
             return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
