@@ -261,7 +261,6 @@ class ExchangeWrapper:
                     "precision_price": market.get("precision", {}).get("price", 8),
                     "type": market.get("type", "spot"),
                     "contract": market.get("contract", False),
-                    "contract_size": market.get("contractSize", 1),
                 }
         except Exception as e:
             logger.error(f"Error caching market info: {e}")
@@ -1270,13 +1269,39 @@ class ExchangeWrapper:
         return [s for s in self._markets if s.endswith("/USDT") and ":" not in s]
 
     def get_futures_pairs(self) -> list:
-        """Get all USDT perpetual futures pairs (e.g. BTC/USDT:USDT on Gate.io).
-        Uses the full exchange symbol list so this works even when connected as spot."""
+        """Get all USDT futures pairs from Gate.io.
+        
+        For futures mode, returns ALL available futures contracts.
+        Uses direct API call to ensure we get the complete list.
+        """
         try:
-            all_symbols = list(self.exchange.symbols or [])
-        except Exception:
-            all_symbols = self._markets
-        return sorted([s for s in all_symbols if "/USDT:USDT" in s])
+            # Method 1: Use CCXT's futures symbols if available
+            futures_pairs = [s for s in self._markets if "/USDT:USDT" in s or ("USDT" in s and ":" in s)]
+            
+            # If we got a good number of pairs (>100), return them
+            if len(futures_pairs) > 100:
+                logger.debug(f"Got {len(futures_pairs)} futures pairs from CCXT market list")
+                return futures_pairs
+            
+            # Method 2: Direct API call to get all futures contracts
+            import requests
+            url = "https://api.gateio.ws/api/v4/futures/usdt/contracts"
+            response = requests.get(url, timeout=10)
+            
+            if response.status_code == 200:
+                contracts = response.json()
+                futures_pairs = [f"{c['name']}/USDT:USDT" for c in contracts]
+                logger.info(f"Got {len(futures_pairs)} futures pairs from direct API")
+                return futures_pairs
+            
+            logger.warning(f"Direct API returned status {response.status_code}")
+            
+        except Exception as e:
+            logger.debug(f"get_futures_pairs failed: {e}")
+        
+        # Fallback: return whatever we have
+        logger.warning(f"get_futures_pairs returning {len(futures_pairs)} pairs (may be incomplete)")
+        return futures_pairs
 
     def get_low_minimum_pairs(self, max_min_cost: float = 5.0) -> list:
         """
