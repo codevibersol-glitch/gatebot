@@ -497,6 +497,17 @@ class BotTab:
 
         # Capture market type + leverage before spawning threads
         self._market_type = self._market_var.get().lower()   # "spot" or "futures"
+        
+        # AUTO-DETECT: If exchange is connected as futures, force futures mode
+        exchange_mode = getattr(self.exchange, 'product_type', 'spot')
+        if exchange_mode == 'futures_usdt':
+            self._market_type = 'futures'
+            self._market_var.set("FUTURES")
+            self._emit_log("[SCAN] Auto-detected FUTURES mode from exchange connection")
+        elif exchange_mode == 'spot':
+            self._market_type = 'spot'
+            self._emit_log("[SCAN] Using SPOT mode from exchange connection")
+        
         try:
             self._leverage = int(self._leverage_entry.get())
         except ValueError:
