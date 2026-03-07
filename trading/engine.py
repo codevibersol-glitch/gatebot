@@ -548,13 +548,16 @@ class BotEngine:
                         self._check_exits(matching_cfg, current_price)
                     else:
                         # No config — create temp config with defaults for exit check
+                        # Infer product type from position symbol (:USDT = futures_usdt)
+                        is_futures = ":USDT" in symbol or ":USD" in symbol
                         temp_cfg = BotConfig(
                             symbol=symbol,
                             stop_loss_pct=2.0,
                             take_profit_pct=1.5,
                             trailing_stop=True,
                             trailing_pct=1.5,
-                            product_type="spot",
+                            product_type="futures_usdt" if is_futures else "spot",
+                            leverage=5,
                         )
                         self._check_exits(temp_cfg, current_price)
 
@@ -987,6 +990,11 @@ class BotEngine:
 
         exit_reason = None
         exit_price = current_price
+
+        # Log exit check (verbose for debugging)
+        sl_status = "HIT" if pos.stop_loss_price and ((pos.side == "buy" and current_price <= pos.stop_loss_price) or (pos.side == "sell" and current_price >= pos.stop_loss_price)) else "ok"
+        tp_status = "HIT" if pos.take_profit_price and ((pos.side == "buy" and current_price >= pos.take_profit_price) or (pos.side == "sell" and current_price <= pos.take_profit_price)) else "ok"
+        self._emit_log(f"[EXIT CHECK] {symbol}: PnL=${pos.pnl_usd:.2f} ({pos.pnl_pct:.2f}%) | SL:${pos.stop_loss_price:.4f}[{sl_status}] TP:${pos.take_profit_price:.4f}[{tp_status}] @ ${current_price:.4f}")
 
         # Stop-loss check
         if pos.stop_loss_price:
