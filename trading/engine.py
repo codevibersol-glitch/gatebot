@@ -567,8 +567,8 @@ class BotEngine:
                     logger.error(f"Cycle error ({cfg.symbol}): {e}")
                     self._emit_log(f"❌ [ERROR] {cfg.symbol}: {e}")
 
-            # Send periodic position summary via Telegram
-            self._send_position_summary()
+            # Send periodic position summary via Telegram (DISABLED)
+            # self._send_position_summary()
 
             # Wait for next cycle
             with self._config_lock:
@@ -578,140 +578,8 @@ class BotEngine:
     
     def _send_position_summary(self) -> None:
         """Send periodic position summary via Telegram with REAL-TIME API data."""
-        now = time.time()
-        
-        # Check if it's time to send summary
-        if now - self._last_summary_time < self._summary_interval:
-            return
-        
-        # Only send if we have positions
-        if not self._positions:
-            return
-        
-        try:
-            # Fetch REAL data from API for each position
-            summary_lines = []
-            total_pnl = 0.0
-            total_value = 0.0
-            total_cost_basis = 0.0
-            verification_warnings = []
-            
-            for symbol, pos in self._positions.items():
-                # Get current price from exchange
-                ticker = self.exchange.fetch_ticker(symbol)
-                current_price = ticker.get('last', pos.entry_price) if ticker else pos.entry_price
-                
-                # Get ACTUAL average cost basis from API (REAL entry price)
-                cost_info = self.exchange.get_average_cost(symbol)
-                if 'average_cost' in cost_info:
-                    # Use REAL average cost from API
-                    avg_cost = cost_info['average_cost']
-                    cost_basis = cost_info['total_cost']
-                    
-                    # Calculate REAL PnL based on actual cost basis
-                    current_value = pos.qty * current_price
-                    position_pnl = current_value - cost_basis
-                    position_pnl_pct = (position_pnl / cost_basis * 100) if cost_basis > 0 else 0
-                    
-                    self._emit_log(
-                        f"[PnL] {symbol}: Cost=${cost_basis:.2f}, "
-                        f"Value=${current_value:.2f}, PnL=${position_pnl:.2f} ({position_pnl_pct:+.2f}%)"
-                    )
-                else:
-                    # Fallback to old calculation if no trade history
-                    avg_cost = pos.entry_price
-                    cost_basis = pos.qty * pos.entry_price
-                    current_value = pos.qty * current_price
-                    position_pnl = current_value - cost_basis
-                    position_pnl_pct = (position_pnl / cost_basis * 100) if cost_basis > 0 else 0
-                
-                total_pnl += position_pnl
-                total_value += current_value
-                total_cost_basis += cost_basis
-                
-                # Verify position against exchange (spot symbols only)
-                is_spot_symbol = ":USDT" not in symbol and ":USD" not in symbol
-                if is_spot_symbol:
-                    verification = self.exchange.verify_spot_position(symbol, pos.qty, avg_cost)
-                    if not verification.get('matches', True):
-                        diff_pct = verification.get('difference_pct', 0)
-                        verification_warnings.append(
-                            f"⚠️ {symbol}: Qty mismatch ({diff_pct:+.2f}%)"
-                        )
-                
-                # Format position info - PROFESSIONAL FORMAT (no HTML)
-                pnl_sign = "+" if position_pnl >= 0 else ""
-                pnl_emoji = "🟢" if position_pnl >= 0 else "🔴"
-                
-                # Calculate 24h change if available
-                price_change_24h = ""
-                if ticker:
-                    change_pct = ticker.get('changePercentage', 0)
-                    if change_pct:
-                        change_sign = "+" if change_pct >= 0 else ""
-                        price_change_24h = f" | 24h: {change_sign}{change_pct:.1f}%"
-                
-                # Clean professional format
-                summary_lines.append(
-                    f"{pnl_emoji} *{symbol}*\n"
-                    f"    Qty: {pos.qty:.4f} | Avg: ${avg_cost:.4f} | Now: ${current_price:.4f}{price_change_24h}\n"
-                    f"    Value: ${current_value:.2f} (Cost: ${cost_basis:.2f})\n"
-                    f"    {pnl_emoji} P&L: {pnl_sign}${position_pnl:.2f} ({pnl_sign}{position_pnl_pct:.2f}%)\n"
-                    f"    SL: ${pos.stop_loss_price:.4f} | TP: ${pos.take_profit_price:.4f}"
-                )
-            
-            # Build summary message - PROFESSIONAL HEADER
-            num_positions = len(summary_lines)
-            if num_positions > 1:
-                header = f"📊 *POSITION SUMMARY ({num_positions})*\n" + "─" * 40
-            else:
-                header = f"📈 *POSITION UPDATE*\n" + "─" * 40
-            
-            message_parts = [header, "", '\n\n'.join(summary_lines), ""]
-            
-            # Add verification warnings if any
-            if verification_warnings:
-                message_parts.append("⚠️ *Warnings:*")
-                message_parts.append('\n'.join(verification_warnings))
-                message_parts.append("")
-            
-            # Add totals - PROFESSIONAL FOOTER
-            total_pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
-            pnl_sign = "+" if total_pnl >= 0 else ""
-            pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
-            
-            message_parts.extend([
-                "─" * 40,
-                f"💰 *Portfolio Value:* ${total_value:.2f} (Cost: ${total_cost_basis:.2f})",
-                f"{pnl_emoji} *Total P&L:* {pnl_sign}${total_pnl:.2f} ({pnl_sign}{total_pnl_pct:.2f}%)",
-                f"⏰ {time.strftime('%Y-%m-%d %H:%M:%S')}"
-            ])
-            
-            message = '\n'.join(message_parts)
-            
-            # Send via Telegram with Markdown parsing
-            if config.TELEGRAM_ENABLED:
-                from gatebot.utils.notifications import telegram_notify
-                success = telegram_notify(
-                    config.TELEGRAM_BOT_TOKEN,
-                    config.TELEGRAM_CHAT_ID,
-                    "Position Summary",
-                    message,
-                    parse_mode="Markdown"  # Use Markdown instead of HTML
-                )
-                if success:
-                    self._emit_log(f"📱 Telegram summary sent ({num_positions} positions)")
-                    if verification_warnings:
-                        self._emit_log(f"⚠️ Included {len(verification_warnings)} verification warning(s)")
-                else:
-                    self._emit_log("⚠️ Telegram summary failed")
-            
-            self._last_summary_time = now
-            self._summary_sent = True
-            
-        except Exception as e:
-            logger.error(f"Position summary error: {e}")
-            self._emit_log(f"⚠️ Summary error: {e}")
+        # DISABLED - Telegram summaries turned off
+        return
 
     # ------------------------------------------------------------------ #
     # STRATEGY CYCLE
