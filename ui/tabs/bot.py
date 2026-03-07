@@ -64,6 +64,9 @@ class BotTab:
         self._scan_lock = threading.Lock()
         self._pos_monitors: dict = {}  # symbol → threading.Event (stop signal)
 
+        # Position thread status tracking
+        self._pos_thread_status: dict = {}  # symbol -> {last_update, updates_count, status, last_pnl}
+
         # Slot management: 3 fixed slots, each holds one position
         self._slot_symbols: list = [None, None, None]  # symbol or None per slot
         self._slot_data: list = [{}, {}, {}]           # position data per slot
@@ -563,14 +566,28 @@ class BotTab:
           - Every 5s : fetch_positions → Gate.io unrealised_pnl → authoritative correction
         """
         tick = 0
+        updates_count = 0
+        last_update = time.time()
+        
+        # Initialize thread status
+        self._pos_thread_status[symbol] = {
+            "last_update": last_update,
+            "updates_count": 0,
+            "status": "running",
+            "last_pnl": 0.0,
+            "last_price": 0.0,
+        }
+        
         while not stop.is_set():
             try:
                 if not self.exchange.is_connected:
+                    self._pos_thread_status[symbol]["status"] = "disconnected"
                     stop.wait(timeout=2.0)
                     continue
 
                 slot_data = self._slot_data[slot_idx]
                 if not slot_data:
+                    self._pos_thread_status[symbol]["status"] = "no_data"
                     stop.wait(timeout=1.0)
                     continue
 
@@ -578,6 +595,7 @@ class BotTab:
                 ticker = self.exchange.fetch_ticker(symbol)
                 price = float(ticker.get("last") or ticker.get("close") or 0)
                 if not price:
+                    self._pos_thread_status[symbol]["status"] = "no_price"
                     stop.wait(timeout=1.0)
                     continue
 
@@ -626,6 +644,17 @@ class BotTab:
                                 break
                     except Exception:
                         pass
+
+                # Update thread status
+                updates_count += 1
+                last_update = time.time()
+                self._pos_thread_status[symbol].update({
+                    "last_update": last_update,
+                    "updates_count": updates_count,
+                    "status": "active",
+                    "last_pnl": pnl_usd,
+                    "last_price": price,
+                })
 
                 self.frame.after(0, lambda i=slot_idx, d=updated: self._update_slot(i, d))
 
@@ -1427,12 +1456,26 @@ class BotTab:
         self._tick_status()
 
     def _show_threads(self) -> None:
-        """Show all active threads in log."""
+        """Show all active threads and position monitor status in log."""
         import threading
         self._emit_log("=== ACTIVE THREADS ===")
         for t in threading.enumerate():
             self._emit_log(f"  {t.name:35s} daemon={t.daemon} alive={t.is_alive()}")
         self._emit_log(f"Total: {threading.active_count()} threads")
+        
+        # Show position monitor details
+        if self._pos_thread_status:
+            self._emit_log("=== POSITION MONITORS ===")
+            for symbol, status in self._pos_thread_status.items():
+                last_update = status.get("last_update", 0)
+                seconds_ago = int(time.time() - last_update) if last_update else 999
+                self._emit_log(
+                    f"  {symbol:20s} | Status: {status.get('status', 'unknown'):12s} | "
+                    f"Updates: {status.get('updates_count', 0):5d} | "
+                    f"Last: {seconds_ago:2d}s ago | "
+                    f"PnL: ${status.get('last_pnl', 0):+.2f} | "
+                    f"Price: ${status.get('last_price', 0):.4f}"
+                )
     
     def _tick_status(self) -> None:
         try:
