@@ -179,6 +179,11 @@ AUTO_DEFAULT_SL_PCT       = 2.0
 AUTO_DEFAULT_TP_PCT       = 1.5
 AUTO_DEFAULT_TRAILING_PCT = 1.5
 
+# Scanner limits
+SCANNER_MAX_PAIRS       = 200       # cap on pairs fetched before volume filter
+SCANNER_PRESCAN_LIMIT   = 30        # top N pairs by activity to run strategies on
+SCANNER_OHLCV_LIMIT     = 200       # candles per pair for strategy computation
+
 # Futures defaults
 AUTO_DEFAULT_LEVERAGE     = 5
 AUTO_DEFAULT_MARGIN_MODE  = "isolated"
