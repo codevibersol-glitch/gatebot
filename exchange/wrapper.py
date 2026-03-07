@@ -404,10 +404,26 @@ class ExchangeWrapper:
     # ---- Data fetching -----------------------------------------------
 
     def fetch_balance(self) -> dict:
+        """
+        Fetch account balance.
+        Returns dict with currency keys and balance info.
+        For unified accounts, tries multiple methods.
+        """
         if not self.is_connected:
             return {}
         try:
-            raw = self._with_retry(self.exchange.fetch_balance)
+            # Method 1: Try with unified account type
+            try:
+                logger.debug("[DEBUG] Trying fetch_balance with type=unified...")
+                raw = self.exchange.fetch_balance(params={"type": "unified"})
+                if raw:
+                    logger.debug(f"[DEBUG] Unified balance returned {len(raw)} items")
+            except Exception as e:
+                logger.debug(f"Unified balance failed: {e}")
+                # Method 2: Standard balance
+                logger.debug("[DEBUG] Trying standard fetch_balance...")
+                raw = self._with_retry(self.exchange.fetch_balance)
+            
             result = {}
             for k, v in raw.items():
                 if not isinstance(v, dict):
@@ -418,7 +434,12 @@ class ExchangeWrapper:
                 # Include if total OR free > 0 (Gate.io sometimes shows total=0 with free>0)
                 if total > 0 or free > 0:
                     result[k] = {"free": free, "used": used, "total": max(total, free)}
+            
+            logger.debug(f"[DEBUG] Balance: {len(result)} currencies with non-zero balance")
+            if result:
+                logger.info(f"Wallet balance: {', '.join(list(result.keys())[:10])}{'...' if len(result) > 10 else ''}")
             return result
+            
         except Exception as e:
             error_msg = str(e)
             # Handle Gate.io testnet internal errors gracefully
