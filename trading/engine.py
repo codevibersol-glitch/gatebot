@@ -45,14 +45,9 @@ class Position:
     def update_pnl(self, current_price: float) -> None:
         """Update PnL based on current price."""
         sign = 1 if self.side == "buy" else -1
-        
-        # Calculate PnL percentage
         self.pnl_pct = sign * (current_price - self.entry_price) / self.entry_price * 100.0
-        
-        # Calculate PnL in USD based on actual position value (qty * current_price)
-        # This is more accurate for spot/leveraged tokens
-        current_value = self.qty * current_price
-        self.pnl_usd = sign * (current_value - (self.qty * self.entry_price))
+        # Use notional so futures (integer contracts) calculate correctly
+        self.pnl_usd = self.pnl_pct / 100.0 * self.notional
         
         # Update peak for trailing stop
         if self.side == "buy":
@@ -789,8 +784,14 @@ class BotEngine:
             self._emit_log(f"[WARN] Insufficient data for {symbol}: {len(df)} candles (need 50+)")
             return
 
-        # Check global position ceiling
-        total_open = len(self._positions)
+        # Check global position ceiling (include live exchange positions not in local dict)
+        local_open = len(self._positions)
+        try:
+            live_positions = self.exchange.fetch_positions()
+            live_count = len([p for p in live_positions if float(p.get("size", 0)) != 0])
+        except Exception:
+            live_count = 0
+        total_open = max(local_open, live_count)
         if total_open >= self._global_max_positions:
             self._emit_log(f"[BOT] Global max reached ({total_open}/{self._global_max_positions}) — {symbol} skipped")
             return
@@ -1284,6 +1285,7 @@ class BotEngine:
                     "symbol": pos.symbol,
                     "side": pos.side,
                     "qty": pos.qty,
+                    "notional": pos.notional,
                     "entry": pos.entry_price,
                     "current": current_price if current_price is not None else pos.entry_price,
                     "pnl_pct": pos.pnl_pct,

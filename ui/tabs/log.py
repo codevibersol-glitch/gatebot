@@ -10,7 +10,7 @@ from tkinter import ttk
 
 from gatebot.ui.style import (
     BG, BG_PANEL, GREEN_HI, GREEN_MID, GREEN_DIM,
-    RED_HI, YELLOW_HI, FONT_SMALL, FONT_MONO,
+    RED_HI, YELLOW_HI, CYAN_HI, FONT_SMALL, FONT_MONO,
 )
 from gatebot.config import MAX_LOG_LINES
 
@@ -29,31 +29,30 @@ class LogTab:
     # ------------------------------------------------------------------ #
 
     def _build(self) -> None:
-        # Toolbar
-        toolbar = tk.Frame(self.frame, bg=BG)
-        toolbar.pack(fill="x", padx=8, pady=6)
+        # ── Header bar ────────────────────────────────────────────────────
+        toolbar = tk.Frame(self.frame, bg="#080c14",
+                           highlightbackground=GREEN_DIM, highlightthickness=1)
+        toolbar.pack(fill="x")
 
-        tk.Label(
-            toolbar, text="━━  SYSTEM LOG  ━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold")
-        ).pack(side="left")
+        # Left accent + title
+        tk.Frame(toolbar, bg=CYAN_HI, width=3).pack(side="left", fill="y")
+        tk.Label(toolbar, text="  ◈ SYSTEM LOG  ", fg=CYAN_HI, bg="#080c14",
+                 font=(*FONT_MONO[:1], 10, "bold")).pack(side="left", pady=6)
 
+        # Right side controls
         tk.Button(
             toolbar, text="[ CLEAR ]",
-            fg=RED_HI, bg=BG_PANEL,
-            activebackground=BG, activeforeground=RED_HI,
-            font=FONT_SMALL, relief="flat", bd=1,
-            highlightbackground=GREEN_DIM, highlightthickness=1,
-            padx=8, pady=2, command=self.clear,
-        ).pack(side="right", padx=4)
+            fg=RED_HI, bg="#080c14",
+            activebackground="#110000", activeforeground=RED_HI,
+            font=FONT_SMALL, relief="flat",
+            highlightbackground="#440000", highlightthickness=1,
+            padx=8, pady=3, command=self.clear,
+        ).pack(side="right", padx=8, pady=4)
 
         self._line_lbl = tk.Label(
-            toolbar, text="0 lines", fg=GREEN_DIM, bg=BG, font=FONT_SMALL
+            toolbar, text="0 lines", fg=GREEN_DIM, bg="#080c14", font=FONT_SMALL
         )
-        self._line_lbl.pack(side="right", padx=10)
-
-        # Separator
-        tk.Frame(self.frame, bg=GREEN_DIM, height=1).pack(fill="x")
+        self._line_lbl.pack(side="right", padx=8)
 
         # Text area with scrollbar
         text_frame = tk.Frame(self.frame, bg=BG)

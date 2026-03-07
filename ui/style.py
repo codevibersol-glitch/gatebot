@@ -17,6 +17,8 @@ elif _sys == "Windows":
 else:
     _MONO = "Courier"        # Linux / fallback
 
+MONO = _MONO   # public alias for use in tabs
+
 # ── Palette ────────────────────────────────────────────────────────────────────
 # Three-level background hierarchy — each level is visually distinct.
 BG          = "#0c0e18"    # main background  (deep space blue-black)
@@ -46,6 +48,7 @@ FONT_SMALL  = (_MONO, 9)
 FONT_LARGE  = (_MONO, 13, "bold")
 FONT_TITLE  = (_MONO, 16, "bold")
 FONT_MONO   = (_MONO, 10)
+FONT_PRICE  = (_MONO, 17, "bold")   # big live price on position cards
 
 # ── Chart colors (market tab — untouched) ─────────────────────────────────────
 CHART_BG    = "#080b14"

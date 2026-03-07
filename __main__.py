@@ -4,6 +4,8 @@ Gate.io Trading Bot - Multiple UI Options
 """
 
 import sys
+import signal
+
 
 def main():
     if len(sys.argv) > 1:
@@ -16,12 +18,21 @@ def main():
             from gatebot.ui.terminal_real import main as terminal_main
             terminal_main()
             return
-    
+
     # Default: Matrix-style GUI terminal
     from gatebot.ui.app import TradingApp
-    
+
     app = TradingApp()
+
+    # Ctrl+C: schedule clean shutdown through tkinter mainloop so
+    # all teardown callbacks (stop_bot, save_*, disconnect) run normally.
+    def _sigint(sig, frame):
+        app.root.after(0, app._on_close)
+
+    signal.signal(signal.SIGINT, _sigint)
+
     app.root.mainloop()
+
 
 if __name__ == "__main__":
     main()

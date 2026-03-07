@@ -1266,7 +1266,11 @@ class ExchangeWrapper:
 
     def get_usdt_pairs(self) -> list:
         """Get all USDT spot trading pairs."""
-        return [s for s in self._markets if s.endswith("/USDT") and ":" not in s]
+        pairs = [s for s in self._markets if s.endswith("/USDT") and ":" not in s]
+        logger.debug(f"get_usdt_pairs: Found {len(pairs)} spot pairs from {len(self._markets)} total markets")
+        if len(pairs) == 0:
+            logger.warning(f"get_usdt_pairs: No spot pairs found! self._markets has {len(self._markets)} items: {self._markets[:10]}...")
+        return pairs
 
     def get_futures_pairs(self) -> list:
         """Get all USDT futures pairs from Gate.io.
@@ -1277,15 +1281,17 @@ class ExchangeWrapper:
         try:
             # Method 1: Use CCXT's futures symbols if available
             futures_pairs = [s for s in self._markets if "/USDT:USDT" in s or ("USDT" in s and ":" in s)]
+            logger.debug(f"get_futures_pairs: Found {len(futures_pairs)} futures pairs from CCXT market list ({len(self._markets)} total markets)")
             
             # If we got a good number of pairs (>100), return them
             if len(futures_pairs) > 100:
-                logger.debug(f"Got {len(futures_pairs)} futures pairs from CCXT market list")
+                logger.info(f"Got {len(futures_pairs)} futures pairs from CCXT market list")
                 return futures_pairs
             
             # Method 2: Direct API call to get all futures contracts
             import requests
             url = "https://api.gateio.ws/api/v4/futures/usdt/contracts"
+            logger.debug(f"get_futures_pairs: Fetching from direct API: {url}")
             response = requests.get(url, timeout=10)
             
             if response.status_code == 200:
@@ -1294,10 +1300,12 @@ class ExchangeWrapper:
                 logger.info(f"Got {len(futures_pairs)} futures pairs from direct API")
                 return futures_pairs
             
-            logger.warning(f"Direct API returned status {response.status_code}")
+            logger.warning(f"Direct API returned status {response.status_code}: {response.text[:200]}")
             
         except Exception as e:
-            logger.debug(f"get_futures_pairs failed: {e}")
+            logger.error(f"get_futures_pairs failed: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
         
         # Fallback: return whatever we have
         logger.warning(f"get_futures_pairs returning {len(futures_pairs)} pairs (may be incomplete)")

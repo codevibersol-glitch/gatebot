@@ -97,14 +97,23 @@ class AutoScanner:
 
         # 1. Get all pairs for the selected market type
         try:
+            logger.debug(f"[SCAN] market_type={self.market_type}, exclude_symbols={len(exclude_symbols)}")
             if self.market_type == "futures":
                 all_pairs = self.exchange.get_futures_pairs()
+                logger.debug(f"[SCAN] get_futures_pairs() returned {len(all_pairs)} pairs")
             else:
                 all_pairs = self.exchange.get_usdt_pairs()
+                logger.debug(f"[SCAN] get_usdt_pairs() returned {len(all_pairs)} pairs")
+            
+            logger.debug(f"[SCAN] Exchange has {len(self.exchange._markets)} total markets")
+            logger.debug(f"[SCAN] Sample markets: {self.exchange._markets[:10]}")
+            
             if not all_pairs:
+                logger.warning(f"[SCAN] No {mode_label} pairs found from exchange!")
                 self._emit_log(f"[SCAN] No {mode_label} pairs found from exchange")
                 return self._empty_result(start_time)
         except Exception as e:
+            logger.error(f"[SCAN] Failed to get pairs: {e}")
             self._emit_log(f"[SCAN] Failed to get pairs: {e}")
             return self._empty_result(start_time)
 
@@ -116,7 +125,10 @@ class AutoScanner:
         # 2. Batch fetch tickers → volume filter
         volume_map = {}
         try:
+            logger.debug(f"[SCAN] Fetching tickers for {len(all_pairs)} pairs...")
             tickers = self.exchange.fetch_tickers(all_pairs)
+            logger.debug(f"[SCAN] fetch_tickers returned {len(tickers) if tickers else 0} tickers")
+            
             for sym, tick in tickers.items():
                 if tick is None:
                     continue
@@ -134,7 +146,11 @@ class AutoScanner:
                 change = float(tick.get("percentage") or tick.get("changePercentage") or 0)
                 if vol >= self.min_volume:
                     volume_map[sym] = {"volume_24h": vol, "price_change_pct": change}
+            
+            logger.debug(f"[SCAN] {len(volume_map)} pairs pass ${self.min_volume:,.0f} volume filter")
+            
         except Exception as e:
+            logger.error(f"[SCAN] Ticker fetch failed: {e}")
             self._emit_log(f"[SCAN] Ticker fetch failed: {e}")
             for sym in all_pairs:
                 volume_map[sym] = {"volume_24h": self.min_volume, "price_change_pct": 0.0}

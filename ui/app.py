@@ -1,7 +1,7 @@
 """
 gatebot/ui/app.py
 TradingApp — retro CRT terminal style main window.
-4 tabs: AUTH · MARKET · BOT · LOG
+4 tabs: AUTH · BOT · STATS · LOG
 """
 
 import queue
@@ -149,70 +149,69 @@ class TradingApp:
 
         # Lazy import tabs here to keep module clean
         from gatebot.ui.tabs.auth import AuthTab
-        from gatebot.ui.tabs.market import MarketTab
         from gatebot.ui.tabs.bot import BotTab
         from gatebot.ui.tabs.stats import StatsTab
         from gatebot.ui.tabs.log import LogTab
 
         self.auth_tab   = AuthTab(self.notebook, self.exchange, self.gui_queue)
-        self.market_tab = MarketTab(self.notebook, self.exchange, self.gui_queue, app_state)
         self.bot_tab    = BotTab(self.notebook, self.exchange, self.gui_queue, app_state)
         self.stats_tab  = StatsTab(self.notebook, self.exchange, self.gui_queue)
         self.log_tab    = LogTab(self.notebook, self.gui_queue)
 
         self.notebook.add(self.auth_tab.frame,   text="  ◈  AUTH  ")
-        self.notebook.add(self.market_tab.frame, text="  ◈  MARKET  ")
         self.notebook.add(self.bot_tab.frame,    text="  ◈  BOT  ")
         self.notebook.add(self.stats_tab.frame,  text="  ◈  STATS  ")
         self.notebook.add(self.log_tab.frame,    text="  ◈  LOG  ")
 
     def _build_statusbar(self) -> None:
-        """Retro status bar at bottom."""
-        # Cyan accent line above status bar
-        tk.Frame(self.root, bg="#004466", height=1).pack(fill="x", side="bottom")
+        """Modern terminal status bar at bottom."""
+        _BAR_BG = "#070910"
 
-        _BAR_BG = "#0a0c18"
-        bar = tk.Frame(self.root, bg=_BAR_BG, height=28)
+        # Cyan accent line above
+        tk.Frame(self.root, bg=CYAN_HI, height=1).pack(fill="x", side="bottom")
+
+        bar = tk.Frame(self.root, bg=_BAR_BG, height=30)
         bar.pack(fill="x", side="bottom")
         bar.pack_propagate(False)
 
         def _sep():
-            tk.Label(bar, text="  │  ", fg="#1a2535", bg=_BAR_BG,
-                     font=FONT_SMALL).pack(side="left")
+            tk.Label(bar, text=" ┃ ", fg="#1a2535", bg=_BAR_BG,
+                     font=(_MONO, 9)).pack(side="left")
 
-        # Connection
+        # Connection dot + text
         self._status_conn = tk.Label(
             bar, text="◉ DISCONNECTED", fg=RED_HI, bg=_BAR_BG,
-            font=(_MONO, 9, "bold"), anchor="w"
+            font=(_MONO, 9, "bold"), anchor="w",
         )
-        self._status_conn.pack(side="left", padx=(12, 0))
+        self._status_conn.pack(side="left", padx=(10, 0), pady=0)
         _sep()
 
         # Bot status
         self._status_bot = tk.Label(
             bar, text="BOT: IDLE", fg=GREEN_DIM, bg=_BAR_BG,
-            font=(_MONO, 9, "bold"), anchor="w"
+            font=(_MONO, 9, "bold"), anchor="w",
         )
         self._status_bot.pack(side="left")
         _sep()
 
-        # Latency/data feed indicator
+        # Live feed pulse
         self._status_feed = tk.Label(
-            bar, text="FEED: ░░░░░", fg=GREEN_DIM, bg=_BAR_BG,
-            font=(_MONO, 9), anchor="w"
+            bar, text="FEED ░░░░░", fg=GREEN_DIM, bg=_BAR_BG,
+            font=(_MONO, 9), anchor="w",
         )
         self._status_feed.pack(side="left")
 
-        # App name + clock — right side
+        # Right side: name · version · clock
         self._clock_lbl = tk.Label(
             bar, text="", fg=CYAN_HI, bg=_BAR_BG,
-            font=(_MONO, 9, "bold"), anchor="e"
+            font=(_MONO, 9, "bold"), anchor="e",
         )
-        self._clock_lbl.pack(side="right", padx=12)
-        tk.Label(bar, text=f"{APP_NAME} v{APP_VERSION}",
-                 fg=GREEN_DIM, bg=_BAR_BG, font=(_MONO, 9)).pack(side="right", padx=(4, 0))
-        tk.Label(bar, text=" · ", fg="#1a2535", bg=_BAR_BG,
+        self._clock_lbl.pack(side="right", padx=(0, 10))
+        tk.Label(bar, text=" ┃ ", fg="#1a2535", bg=_BAR_BG,
                  font=(_MONO, 9)).pack(side="right")
+        tk.Label(bar, text=f"{APP_NAME}  v{APP_VERSION}",
+                 fg=GREEN_DIM, bg=_BAR_BG, font=(_MONO, 9)).pack(side="right", padx=(0, 4))
+
         self._tick_clock()
         self._tick_feed()
 
@@ -221,15 +220,19 @@ class TradingApp:
         self._clock_lbl.config(text=now)
         self.root.after(1000, self._tick_clock)
 
-    _feed_frames = ["█░░░░", "██░░░", "███░░", "████░", "█████",
-                    "████░", "███░░", "██░░░", "█░░░░", "░░░░░"]
+    _feed_frames = [
+        "FEED ▁▁▁▁▁", "FEED ▂▁▁▁▁", "FEED ▃▂▁▁▁", "FEED ▄▃▂▁▁",
+        "FEED ▅▄▃▂▁", "FEED ▆▅▄▃▂", "FEED ▇▆▅▄▃", "FEED █▇▆▅▄",
+        "FEED █▇▆▅▄", "FEED ▇▆▅▄▃", "FEED ▆▅▄▃▂", "FEED ▅▄▃▂▁",
+        "FEED ▄▃▂▁▁", "FEED ▃▂▁▁▁", "FEED ▂▁▁▁▁", "FEED ▁▁▁▁▁",
+    ]
     _feed_idx = 0
 
     def _tick_feed(self) -> None:
         frame = self._feed_frames[self._feed_idx % len(self._feed_frames)]
-        self._status_feed.config(text=f"FEED: {frame}")
+        self._status_feed.config(text=frame)
         self._feed_idx += 1
-        self.root.after(220, self._tick_feed)
+        self.root.after(180, self._tick_feed)
 
     # ------------------------------------------------------------------ #
     # QUEUE DISPATCHER
@@ -273,11 +276,9 @@ class TradingApp:
             self.log_tab.append(str(data))
 
         elif kind == "ticker_update":
-            self.market_tab.on_ticker_update(data)
             self.bot_tab.on_ticker_update(data)
 
         elif kind == "market_update":
-            self.market_tab.on_market_update(data)
             self.bot_tab.on_market_update(data)
 
         elif kind == "bot_status":
@@ -358,7 +359,10 @@ class TradingApp:
                 size = float(gp.get("size") or 0)
                 if size <= 0:
                     continue
-                contract = gp.get("contract", "").replace("_", "/")
+                # Gate.io contract: "ACE_USDT" → CCXT futures symbol: "ACE/USDT:USDT"
+                raw = gp.get("contract", "")
+                parts = raw.split("_", 1)
+                contract = f"{parts[0]}/{parts[1]}:{parts[1]}" if len(parts) == 2 else raw
                 entry_price = float(gp.get("entry_price") or 0)
                 unrealised_pnl = float(gp.get("unrealised_pnl") or 0)
                 leverage = int(gp.get("leverage") or 1)
@@ -367,7 +371,13 @@ class TradingApp:
                     current_price = float(ticker.get("last") or entry_price)
                 except Exception:
                     current_price = entry_price
-                notional = size * (entry_price or current_price)
+                # Get contract_size for accurate notional
+                try:
+                    minfo = self.exchange.get_market_info(contract)
+                    cs = float(minfo.get("contract_size") or 1.0)
+                except Exception:
+                    cs = 1.0
+                notional = abs(size) * cs * (entry_price or current_price)
                 pnl_pct = (unrealised_pnl / notional * 100) if notional else 0
                 _emit_pos({
                     "symbol": contract,
@@ -481,10 +491,6 @@ class TradingApp:
     def _on_close(self) -> None:
         try:
             self.bot_tab.stop_bot()
-        except Exception:
-            pass
-        try:
-            self.market_tab._stop_websocket()
         except Exception:
             pass
         self.root.destroy()

@@ -4,24 +4,30 @@ Automated multi-pair scanner + trader UI.
 Set-it-and-forget-it: scans all pairs, picks top 3, auto-trades, rescans on close.
 """
 
+import json
 import queue
 import threading
 import time
 import logging
 import tkinter as tk
 from tkinter import ttk, messagebox
+from pathlib import Path
 
 from gatebot.exchange.wrapper import ExchangeWrapper
 from gatebot.trading.engine import BotEngine, BotConfig
 from gatebot.trading.scanner import AutoScanner, ScanResult
 from gatebot.ui.style import (
     BG, BG_PANEL, BG_INPUT, GREEN_HI, GREEN_MID, GREEN_DIM,
-    RED_HI, YELLOW_HI, WHITE_DIM, CYAN_HI, FONT_SMALL, FONT_MONO,
+    RED_HI, YELLOW_HI, WHITE_DIM, CYAN_HI, FONT_MONO, FONT_PRICE, MONO,
 )
 from gatebot import config
 from gatebot.state import AppState
 
 logger = logging.getLogger("gatebot.bot_tab")
+
+_GATEBOT_DIR   = Path.home() / ".gatebot"
+_SETTINGS_FILE = _GATEBOT_DIR / "bot_settings.json"
+_HISTORY_FILE  = _GATEBOT_DIR / "trade_history.json"
 
 _SCAN_ANIM = ["░▒▓█▓▒░", "▒▓█▓▒░▒", "▓█▓▒░▒▓", "█▓▒░▒▓█", "▓▒░▒▓█▓"]
 _SCAN_ANIM_IDX = 0
@@ -56,7 +62,7 @@ class BotTab:
         self._is_running: bool = False
         self._scanning: bool = False
         self._scan_lock = threading.Lock()
-        self._price_stop: threading.Event = threading.Event()
+        self._pos_monitors: dict = {}  # symbol → threading.Event (stop signal)
 
         # Slot management: 3 fixed slots, each holds one position
         self._slot_symbols: list = [None, None, None]  # symbol or None per slot
@@ -72,6 +78,8 @@ class BotTab:
         self._trade_history: list = []
 
         self._build()
+        self._load_settings()
+        self._load_history()
         self._start_clock()
         self._start_scan_anim()
 
@@ -89,142 +97,119 @@ class BotTab:
         self._build_position_cards(outer)
         self._build_trade_history(outer)
 
+    # ── Modern section header helper ─────────────────────────────────────
+
+    def _section_hdr(self, parent: tk.Frame, title: str) -> tk.Label:
+        """Cyan left-bar accent + bold title + dim rule to the right."""
+        f = tk.Frame(parent, bg=BG)
+        f.pack(fill="x", pady=(10, 4))
+        tk.Frame(f, bg=CYAN_HI, width=3).pack(side="left", fill="y")
+        lbl = tk.Label(f, text=f"  {title}  ", fg=CYAN_HI, bg=BG,
+                       font=(MONO, 10, "bold"))
+        lbl.pack(side="left")
+        tk.Frame(f, bg=GREEN_DIM, height=1).pack(
+            side="left", fill="x", expand=True, pady=(9, 0))
+        return lbl
+
     # ── [A] Config row ────────────────────────────────────────────────────
 
     def _build_config_row(self, parent: tk.Frame) -> None:
-        tk.Label(
-            parent,
-            text="━━━━━━━━━━  AUTO SCANNER & TRADER  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
-        ).pack(pady=(0, 6))
+        self._section_hdr(parent, "AUTO SCANNER & TRADER")
 
-        cfg_frame = tk.Frame(parent, bg=BG_PANEL,
-                             highlightbackground=GREEN_DIM, highlightthickness=1)
-        cfg_frame.pack(fill="x", pady=(0, 6))
+        panel = tk.Frame(parent, bg=BG_PANEL,
+                         highlightbackground=GREEN_DIM, highlightthickness=1)
+        panel.pack(fill="x", pady=(0, 4))
 
-        row1 = tk.Frame(cfg_frame, bg=BG_PANEL)
-        row1.pack(fill="x", padx=10, pady=8)
+        # ── Parameters row ────────────────────────────────────────────────
+        params = tk.Frame(panel, bg=BG_PANEL)
+        params.pack(fill="x", padx=12, pady=(10, 4))
 
-        def _lbl(parent, text):
-            tk.Label(parent, text=text, fg=GREEN_MID, bg=BG_PANEL,
-                     font=("Courier", 9)).pack(side="left", padx=(14, 2))
+        def _lbl(p, text):
+            tk.Label(p, text=text, fg=GREEN_DIM, bg=BG_PANEL,
+                     font=(MONO, 8, "bold")).pack(side="left", padx=(10, 2))
 
-        def _entry(parent, default, width=8):
-            e = tk.Entry(parent, width=width, bg=BG_INPUT, fg=GREEN_HI,
-                         insertbackground=GREEN_HI, font=FONT_MONO,
+        def _entry(p, default, width=7):
+            e = tk.Entry(p, width=width, bg=BG_INPUT, fg=CYAN_HI,
+                         insertbackground=CYAN_HI, font=FONT_MONO,
                          relief="flat", highlightbackground=GREEN_DIM,
                          highlightthickness=1)
             e.insert(0, default)
-            e.pack(side="left", padx=(0, 6))
+            e.pack(side="left", padx=(0, 4))
             return e
 
-        _lbl(row1, "AMOUNT $")
-        self._amount_entry = _entry(row1, str(config.AUTO_DEFAULT_AMOUNT_USD), width=7)
+        _lbl(params, "AMOUNT $")
+        self._amount_entry = _entry(params, str(config.AUTO_DEFAULT_AMOUNT_USD), width=7)
 
-        _lbl(row1, "STOP LOSS %")
-        self._sl_entry = _entry(row1, str(config.AUTO_DEFAULT_SL_PCT), width=6)
+        _lbl(params, "SL %")
+        self._sl_entry = _entry(params, str(config.AUTO_DEFAULT_SL_PCT), width=5)
 
-        _lbl(row1, "TAKE PROFIT %")
-        self._tp_entry = _entry(row1, str(config.AUTO_DEFAULT_TP_PCT), width=6)
+        _lbl(params, "TP %")
+        self._tp_entry = _entry(params, str(config.AUTO_DEFAULT_TP_PCT), width=5)
 
-        _lbl(row1, "MIN VOL 24H $")
+        _lbl(params, "MARKET")
+        self._market_var = tk.StringVar(value="SPOT")
+        ttk.Combobox(params, textvariable=self._market_var,
+                     values=["SPOT", "FUTURES"], width=8,
+                     state="readonly", font=FONT_MONO).pack(side="left", padx=(0, 4))
+
+        _lbl(params, "LEVERAGE")
+        self._leverage_entry = _entry(params, str(config.AUTO_DEFAULT_LEVERAGE), width=4)
+
+        _lbl(params, "MIN VOL")
         self._minvol_var = tk.StringVar(value="50k")
         vol_options = ["10k", "50k", "100k", "500k", "1M"]
-        vol_map = {"10k": 10_000, "50k": 50_000, "100k": 100_000, "500k": 500_000, "1M": 1_000_000}
-        self._vol_map = vol_map
-        vol_cb = ttk.Combobox(row1, textvariable=self._minvol_var,
-                              values=vol_options, width=6, state="readonly",
-                              font=FONT_MONO)
-        vol_cb.pack(side="left", padx=(0, 6))
+        self._vol_map = {"10k": 10_000, "50k": 50_000, "100k": 100_000,
+                         "500k": 500_000, "1M": 1_000_000}
+        ttk.Combobox(params, textvariable=self._minvol_var,
+                     values=vol_options, width=5,
+                     state="readonly", font=FONT_MONO).pack(side="left", padx=(0, 4))
 
-        _lbl(row1, "MAX POSITIONS")
-        self._maxpos_lbl = tk.Label(row1, text="3", fg=WHITE_DIM, bg=BG_PANEL,
-                                    font=("Courier", 10, "bold"))
-        self._maxpos_lbl.pack(side="left", padx=(0, 14))
+        tk.Label(params, text="(futures only)", fg=GREEN_DIM, bg=BG_PANEL,
+                 font=(MONO, 7)).pack(side="left", padx=(6, 0))
 
-        _lbl(row1, "MARKET")
-        self._market_var = tk.StringVar(value="SPOT")
-        market_cb = ttk.Combobox(row1, textvariable=self._market_var,
-                                  values=["SPOT", "FUTURES"], width=8,
-                                  state="readonly", font=FONT_MONO)
-        market_cb.pack(side="left", padx=(0, 6))
+        # kept for compat (not displayed)
+        self._maxpos_lbl = tk.Label(params, text="", bg=BG_PANEL)
+        self._leverage_hint = tk.Label(params, text="", bg=BG_PANEL)
 
-        _lbl(row1, "LEVERAGE")
-        self._leverage_entry = _entry(row1, str(config.AUTO_DEFAULT_LEVERAGE), width=4)
-        self._leverage_hint = tk.Label(row1, text="(futures only)",
-                                       fg=GREEN_DIM, bg=BG_PANEL,
-                                       font=("Courier", 8))
-        self._leverage_hint.pack(side="left", padx=(0, 6))
+        # ── Thin divider ──────────────────────────────────────────────────
+        tk.Frame(panel, bg=GREEN_DIM, height=1).pack(fill="x", padx=8)
 
-        # Buttons
-        row2 = tk.Frame(cfg_frame, bg=BG_PANEL)
-        row2.pack(fill="x", padx=10, pady=(0, 8))
+        # ── Controls row ──────────────────────────────────────────────────
+        ctrl = tk.Frame(panel, bg=BG_PANEL)
+        ctrl.pack(fill="x", padx=12, pady=(6, 10))
 
-        self._start_btn = tk.Button(
-            row2, text="[ ▶  START AUTO BOT ]",
-            fg=GREEN_HI, bg=BG_PANEL,
-            activebackground=GREEN_DIM, activeforeground=GREEN_HI,
-            font=("Courier", 12, "bold"), relief="flat", bd=1,
-            highlightbackground=GREEN_MID, highlightthickness=1,
-            padx=14, pady=6, command=self.start_bot,
-        )
-        self._start_btn.pack(side="left", padx=(0, 8))
+        def _btn(p, text, fg, hl_color, cmd, state="normal"):
+            b = tk.Button(
+                p, text=text, fg=fg, bg=BG_PANEL,
+                activebackground="#040d04", activeforeground=fg,
+                font=(MONO, 10, "bold"), relief="flat",
+                highlightbackground=hl_color, highlightthickness=1,
+                padx=12, pady=5, command=cmd, state=state,
+            )
+            b.pack(side="left", padx=(0, 6))
+            return b
 
-        self._stop_btn = tk.Button(
-            row2, text="[ ■  STOP BOT ]",
-            fg=RED_HI, bg=BG_PANEL,
-            activebackground="#1a0000", activeforeground=RED_HI,
-            font=("Courier", 12, "bold"), relief="flat", bd=1,
-            highlightbackground="#550000", highlightthickness=1,
-            padx=14, pady=6, command=self.stop_bot, state="disabled",
-        )
-        self._stop_btn.pack(side="left", padx=(0, 8))
+        self._start_btn  = _btn(ctrl, "[ ▶  START AUTO BOT ]", GREEN_HI,  GREEN_MID,  self.start_bot)
+        self._stop_btn   = _btn(ctrl, "[ ■  STOP BOT ]",        RED_HI,   "#550000",  self.stop_bot,      state="disabled")
+        self._rescan_btn = _btn(ctrl, "[ ↺  FORCE RESCAN ]",    YELLOW_HI,"#554400",  self._force_rescan, state="disabled")
+        self._sync_btn   = _btn(ctrl, "[ ⟳  SYNC WALLET ]",     GREEN_MID, GREEN_DIM, self._sync_wallet)
 
-        self._rescan_btn = tk.Button(
-            row2, text="[ ↺  FORCE RESCAN ]",
-            fg=YELLOW_HI, bg=BG_PANEL,
-            activebackground="#1a1400", activeforeground=YELLOW_HI,
-            font=("Courier", 11, "bold"), relief="flat", bd=1,
-            highlightbackground="#555500", highlightthickness=1,
-            padx=12, pady=6, command=self._force_rescan, state="disabled",
-        )
-        self._rescan_btn.pack(side="left", padx=(0, 8))
-
-        self._sync_btn = tk.Button(
-            row2, text="[ ⟳  SYNC WALLET ]",
-            fg=GREEN_MID, bg=BG_PANEL,
-            activebackground="#001a00", activeforeground=GREEN_HI,
-            font=("Courier", 11, "bold"), relief="flat", bd=1,
-            highlightbackground=GREEN_DIM, highlightthickness=1,
-            padx=12, pady=6, command=self._sync_wallet,
-        )
-        self._sync_btn.pack(side="left", padx=(0, 8))
-
-        # 1h HTF trend filter toggle
         self._htf_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
-            row2, text="1H TREND FILTER",
+            ctrl, text="1H TREND FILTER",
             variable=self._htf_var,
             fg=GREEN_DIM, bg=BG_PANEL,
             activebackground=BG_PANEL, activeforeground=GREEN_HI,
-            selectcolor=BG_INPUT,
-            font=("Courier", 9), relief="flat",
+            selectcolor=BG_INPUT, font=(MONO, 9), relief="flat",
         ).pack(side="left", padx=(14, 0))
 
-        # Note: FUTURES ONLY
-        tk.Label(
-            cfg_frame, text="ℹ FUTURES ONLY mode enabled",
-            fg=GREEN_DIM, bg=BG, font=FONT_SMALL
-        ).pack(pady=(4, 0))
+        tk.Label(ctrl, text="· FUTURES / USDT PERPETUALS",
+                 fg=GREEN_DIM, bg=BG_PANEL, font=(MONO, 8)).pack(side="right", padx=4)
 
     # ── [B] Scan results treeview ─────────────────────────────────────────
 
     def _build_scan_results(self, parent: tk.Frame) -> None:
-        tk.Label(
-            parent,
-            text="━━━━━━━━━━  SCAN RESULTS  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
-        ).pack(pady=(8, 4))
+        self._section_hdr(parent, "SCAN RESULTS")
 
         # ── Live scanning progress row ────────────────────────────────────
         prog_frame = tk.Frame(parent, bg=BG_PANEL,
@@ -300,61 +285,39 @@ class BotTab:
     # ── [C] Status bar ────────────────────────────────────────────────────
 
     def _build_status_bar(self, parent: tk.Frame) -> None:
-        tk.Label(
-            parent,
-            text="━━━━━━━━━━  BOT STATUS  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
-        ).pack(pady=(6, 4))
+        self._section_hdr(parent, "BOT STATUS")
 
         bar = tk.Frame(parent, bg=BG_PANEL,
                        highlightbackground=GREEN_DIM, highlightthickness=1)
         bar.pack(fill="x", pady=(0, 6))
 
-        row = tk.Frame(bar, bg=BG_PANEL)
-        row.pack(fill="x", padx=10, pady=6)
+        chips = tk.Frame(bar, bg=BG_PANEL)
+        chips.pack(fill="x", padx=10, pady=8)
 
-        self._bot_status_lbl = tk.Label(
-            row, text="■ BOT IDLE",
-            fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 11, "bold"),
-        )
-        self._bot_status_lbl.pack(side="left", padx=(0, 20))
+        # ── chip helper ──────────────────────────────────────────────
+        _CHIP_BG = "#080c14"
 
-        self._pos_count_lbl = tk.Label(
-            row, text="Positions: 0/3",
-            fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO,
-        )
-        self._pos_count_lbl.pack(side="left", padx=(0, 20))
+        def _chip(title: str, initial: str, fg=GREEN_HI, width=18) -> tk.Label:
+            frame = tk.Frame(chips, bg=_CHIP_BG,
+                             highlightbackground=GREEN_DIM, highlightthickness=1)
+            frame.pack(side="left", padx=(0, 8))
+            tk.Label(frame, text=f" {title} ", fg=GREEN_DIM, bg=_CHIP_BG,
+                     font=(MONO, 7, "bold")).pack(anchor="w", padx=4, pady=(4, 0))
+            val = tk.Label(frame, text=initial, fg=fg, bg=_CHIP_BG,
+                           font=(MONO, 11, "bold"), width=width, anchor="w")
+            val.pack(padx=6, pady=(0, 5))
+            return val
 
-        self._uptime_lbl = tk.Label(
-            row, text="Uptime: --:--:--",
-            fg=GREEN_DIM, bg=BG_PANEL, font=FONT_MONO,
-        )
-        self._uptime_lbl.pack(side="left", padx=(0, 20))
-
-        row2 = tk.Frame(bar, bg=BG_PANEL)
-        row2.pack(fill="x", padx=10, pady=(0, 6))
-
-        self._pnl_lbl = tk.Label(
-            row2, text="Session PnL: $0.00",
-            fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO,
-        )
-        self._pnl_lbl.pack(side="left", padx=(0, 20))
-
-        self._wins_lbl = tk.Label(
-            row2, text="Wins: 0  Losses: 0  Win Rate: --%",
-            fg=GREEN_DIM, bg=BG_PANEL, font=FONT_MONO,
-        )
-        self._wins_lbl.pack(side="left")
+        self._bot_status_lbl = _chip("STATUS",     "■ IDLE",          GREEN_DIM, 20)
+        self._pos_count_lbl  = _chip("POSITIONS",  "0 / 3",           GREEN_MID, 8)
+        self._uptime_lbl     = _chip("UPTIME",     "--:--:--",        GREEN_DIM, 10)
+        self._pnl_lbl        = _chip("SESSION P&L","$0.00",           GREEN_MID, 14)
+        self._wins_lbl       = _chip("TRADES",     "W:0  L:0  --%",   GREEN_DIM, 18)
 
     # ── [D] Position cards ────────────────────────────────────────────────
 
     def _build_position_cards(self, parent: tk.Frame) -> None:
-        tk.Label(
-            parent,
-            text="━━━━━━━━━━  OPEN POSITIONS (0/3)  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
-        ).pack(pady=(6, 4))
-        self._pos_section_lbl = parent.winfo_children()[-1]
+        self._pos_section_lbl = self._section_hdr(parent, "OPEN POSITIONS  ·  0 / 3")
 
         cards_row = tk.Frame(parent, bg=BG)
         cards_row.pack(fill="x", pady=(0, 6))
@@ -363,10 +326,10 @@ class BotTab:
         for i in range(3):
             card = tk.Frame(
                 cards_row, bg=BG_PANEL,
-                highlightbackground=GREEN_DIM, highlightthickness=1,
-                width=310, height=170,
+                highlightbackground=GREEN_DIM, highlightthickness=2,
+                width=340, height=240,
             )
-            card.pack(side="left", expand=True, fill="both", padx=(0 if i == 0 else 6, 0))
+            card.pack(side="left", expand=True, fill="both", padx=(0 if i == 0 else 8, 0))
             card.pack_propagate(False)
             widgets = self._build_card(card, i)
             self._card_frames.append(widgets)
@@ -374,89 +337,108 @@ class BotTab:
     def _build_card(self, parent: tk.Frame, slot_idx: int) -> dict:
         """Build a single position card. Returns dict of widget references."""
         w = {}
+        w["card_frame"] = parent   # kept for border-color updates
 
-        # Header: SLOT N label + pair name
-        hdr = tk.Frame(parent, bg=BG_PANEL)
-        hdr.pack(fill="x", padx=8, pady=(6, 0))
-        w["slot_lbl"] = tk.Label(
-            hdr, text=f"SLOT {slot_idx + 1}", fg=GREEN_DIM, bg=BG_PANEL,
-            font=("Courier", 8),
-        )
-        w["slot_lbl"].pack(side="left")
-        w["pair_lbl"] = tk.Label(
-            hdr, text="EMPTY", fg=GREEN_DIM, bg=BG_PANEL,
-            font=("Courier", 11, "bold"),
-        )
-        w["pair_lbl"].pack(side="right")
+        _HDR_BG = "#0a1020"
 
-        # Side badge
-        w["side_lbl"] = tk.Label(
-            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
-        )
-        w["side_lbl"].pack(fill="x", padx=8)
+        # ── Header strip ──────────────────────────────────────────────────
+        hdr = tk.Frame(parent, bg=_HDR_BG, height=30)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
 
-        # Price row
-        pr = tk.Frame(parent, bg=BG_PANEL)
-        pr.pack(fill="x", padx=8, pady=(2, 0))
-        tk.Label(pr, text="Entry:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["entry_lbl"] = tk.Label(pr, text="—", fg=WHITE_DIM, bg=BG_PANEL, font=FONT_MONO)
-        w["entry_lbl"].pack(side="left", padx=(4, 14))
-        tk.Label(pr, text="Now:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["current_lbl"] = tk.Label(pr, text="—", fg=CYAN_HI, bg=BG_PANEL, font=FONT_MONO)
-        w["current_lbl"].pack(side="left", padx=(4, 0))
+        tk.Label(hdr, text=f"◈ SLOT {slot_idx + 1}", fg=GREEN_DIM, bg=_HDR_BG,
+                 font=(MONO, 8)).pack(side="left", padx=8, pady=6)
 
-        # PnL row
-        pnl_r = tk.Frame(parent, bg=BG_PANEL)
-        pnl_r.pack(fill="x", padx=8, pady=(2, 0))
-        tk.Label(pnl_r, text="P&L:", fg=GREEN_DIM, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["pnl_lbl"] = tk.Label(pnl_r, text="—", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 10, "bold"))
-        w["pnl_lbl"].pack(side="left", padx=(4, 0))
+        w["pair_lbl"] = tk.Label(hdr, text="——  EMPTY  ——", fg=GREEN_DIM, bg=_HDR_BG,
+                                 font=(MONO, 9, "bold"))
+        w["pair_lbl"].pack(side="right", padx=8)
 
-        # PnL bar
-        w["bar_lbl"] = tk.Label(
-            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
-        )
-        w["bar_lbl"].pack(fill="x", padx=8, pady=(1, 0))
+        # ── Divider ───────────────────────────────────────────────────────
+        tk.Frame(parent, bg=GREEN_DIM, height=1).pack(fill="x")
 
-        # SL / TP row
-        sltp = tk.Frame(parent, bg=BG_PANEL)
-        sltp.pack(fill="x", padx=8, pady=(1, 0))
-        tk.Label(sltp, text="SL:", fg=RED_HI, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["sl_lbl"] = tk.Label(sltp, text="—", fg=RED_HI, bg=BG_PANEL, font=FONT_MONO)
-        w["sl_lbl"].pack(side="left", padx=(2, 12))
-        tk.Label(sltp, text="TP:", fg=GREEN_MID, bg=BG_PANEL, font=FONT_SMALL).pack(side="left")
-        w["tp_lbl"] = tk.Label(sltp, text="—", fg=GREEN_MID, bg=BG_PANEL, font=FONT_MONO)
-        w["tp_lbl"].pack(side="left", padx=(2, 0))
+        # ── Side + leverage ───────────────────────────────────────────────
+        side_row = tk.Frame(parent, bg=BG_PANEL)
+        side_row.pack(fill="x", padx=10, pady=(6, 0))
+        w["side_lbl"] = tk.Label(side_row, text="", fg=GREEN_DIM, bg=BG_PANEL,
+                                 font=(MONO, 9, "bold"))
+        w["side_lbl"].pack(side="left")
 
-        # Scanning animation label (shown when slot is empty but bot running)
-        w["anim_lbl"] = tk.Label(
-            parent, text="", fg=GREEN_DIM, bg=BG_PANEL, font=("Courier", 9),
-        )
-        w["anim_lbl"].pack(fill="x", padx=8, pady=(2, 0))
+        # ── Live price + delta ────────────────────────────────────────────
+        price_row = tk.Frame(parent, bg=BG_PANEL)
+        price_row.pack(fill="x", padx=10, pady=(4, 0))
 
-        # Force sell button
+        w["current_lbl"] = tk.Label(price_row, text="——", fg=CYAN_HI, bg=BG_PANEL,
+                                    font=FONT_PRICE)
+        w["current_lbl"].pack(side="left")
+
+        w["delta_lbl"] = tk.Label(price_row, text="", fg=GREEN_DIM, bg=BG_PANEL,
+                                  font=(MONO, 10, "bold"))
+        w["delta_lbl"].pack(side="right")
+
+        # ── P&L ──────────────────────────────────────────────────────────
+        pnl_row = tk.Frame(parent, bg=BG_PANEL)
+        pnl_row.pack(fill="x", padx=10, pady=(6, 0))
+        tk.Label(pnl_row, text="P&L", fg=GREEN_DIM, bg=BG_PANEL,
+                 font=(MONO, 8)).pack(side="left")
+        w["pnl_lbl"] = tk.Label(pnl_row, text="—", fg=GREEN_DIM, bg=BG_PANEL,
+                                font=(MONO, 12, "bold"))
+        w["pnl_lbl"].pack(side="left", padx=(8, 0))
+
+        # ── Progress bar ──────────────────────────────────────────────────
+        w["bar_lbl"] = tk.Label(parent, text="", fg=GREEN_DIM, bg=BG_PANEL,
+                                font=(MONO, 8))
+        w["bar_lbl"].pack(fill="x", padx=10, pady=(2, 0))
+
+        # ── Divider ───────────────────────────────────────────────────────
+        tk.Frame(parent, bg=GREEN_DIM, height=1).pack(fill="x", padx=6, pady=(4, 2))
+
+        # ── Entry ─────────────────────────────────────────────────────────
+        entry_row = tk.Frame(parent, bg=BG_PANEL)
+        entry_row.pack(fill="x", padx=10)
+        tk.Label(entry_row, text="ENTRY", fg=GREEN_DIM, bg=BG_PANEL,
+                 font=(MONO, 7)).pack(side="left")
+        w["entry_lbl"] = tk.Label(entry_row, text="—", fg=WHITE_DIM, bg=BG_PANEL,
+                                  font=(MONO, 9))
+        w["entry_lbl"].pack(side="left", padx=(4, 0))
+
+        # ── SL / TP ───────────────────────────────────────────────────────
+        sltp_row = tk.Frame(parent, bg=BG_PANEL)
+        sltp_row.pack(fill="x", padx=10, pady=(2, 0))
+        tk.Label(sltp_row, text="SL", fg=RED_HI, bg=BG_PANEL,
+                 font=(MONO, 7)).pack(side="left")
+        w["sl_lbl"] = tk.Label(sltp_row, text="—", fg=RED_HI, bg=BG_PANEL,
+                               font=(MONO, 9))
+        w["sl_lbl"].pack(side="left", padx=(3, 12))
+        tk.Label(sltp_row, text="TP", fg=GREEN_MID, bg=BG_PANEL,
+                 font=(MONO, 7)).pack(side="left")
+        w["tp_lbl"] = tk.Label(sltp_row, text="—", fg=GREEN_MID, bg=BG_PANEL,
+                               font=(MONO, 9))
+        w["tp_lbl"].pack(side="left", padx=(3, 0))
+
+        # ── Scanning animation ────────────────────────────────────────────
+        w["anim_lbl"] = tk.Label(parent, text="", fg=YELLOW_HI, bg=BG_PANEL,
+                                 font=(MONO, 8))
+        w["anim_lbl"].pack(fill="x", padx=10, pady=(2, 0))
+
+        # ── Force sell ────────────────────────────────────────────────────
         w["sell_btn"] = tk.Button(
             parent, text="[ ✕  FORCE SELL ]",
             fg=RED_HI, bg=BG_PANEL,
-            activebackground="#1a0000", activeforeground=RED_HI,
-            font=("Courier", 9, "bold"), relief="flat", bd=1,
-            highlightbackground="#330000", highlightthickness=1,
+            activebackground="#200000", activeforeground=RED_HI,
+            font=(MONO, 9, "bold"), relief="flat",
+            highlightbackground="#440000", highlightthickness=1,
             padx=8, pady=3,
             command=lambda idx=slot_idx: self._force_sell_slot(idx),
             state="disabled",
         )
-        w["sell_btn"].pack(pady=(4, 6))
+        w["sell_btn"].pack(pady=(4, 8))
 
         return w
 
     # ── [E] Trade history ─────────────────────────────────────────────────
 
     def _build_trade_history(self, parent: tk.Frame) -> None:
-        tk.Label(
-            parent,
-            text="━━━━━━━━━━  TRADE HISTORY  ━━━━━━━━━━",
-            fg=GREEN_MID, bg=BG, font=("Courier", 10, "bold"),
-        ).pack(pady=(6, 4))
+        self._section_hdr(parent, "TRADE HISTORY")
 
         hist_frame = tk.Frame(parent, bg=BG_PANEL,
                               highlightbackground=GREEN_DIM, highlightthickness=1)
@@ -504,6 +486,7 @@ class BotTab:
             messagebox.showerror("Invalid Config", "Amount, SL%, and TP% must be positive.")
             return
 
+        self._save_settings()
         min_vol = self._vol_map.get(self._minvol_var.get(), 50_000)
 
         self._is_running = True
@@ -541,14 +524,6 @@ class BotTab:
         self._engine.configure([])
         self._engine.start()
 
-        # Start live price updater thread
-        self._price_stop = threading.Event()
-        threading.Thread(
-            target=self._price_update_loop,
-            daemon=True,
-            name="PriceUpdater",
-        ).start()
-
         # Update UI
         self._start_btn.config(state="disabled")
         self._stop_btn.config(state="normal")
@@ -564,48 +539,104 @@ class BotTab:
             name="InitialScan",
         ).start()
 
-    def _price_update_loop(self) -> None:
-        """Daemon thread: fetches live prices every 2s and pushes to position cards."""
-        while self._is_running and not self._price_stop.is_set():
+    def _spawn_position_monitor(self, symbol: str, slot_idx: int) -> None:
+        """Start a per-position daemon thread that owns all data-fetching for this symbol."""
+        old = self._pos_monitors.pop(symbol, None)
+        if old:
+            old.set()
+        stop_evt = threading.Event()
+        self._pos_monitors[symbol] = stop_evt
+        threading.Thread(
+            target=self._position_monitor_loop,
+            args=(symbol, slot_idx, stop_evt),
+            name=f"PosMon:{symbol}",
+            daemon=True,
+        ).start()
+        logger.info(f"[PosMon] Started monitor thread for {symbol} → slot {slot_idx}")
+
+    def _position_monitor_loop(self, symbol: str, slot_idx: int, stop: threading.Event) -> None:
+        """
+        Per-position daemon:
+          - Every 1s : fetch_ticker → local price/PnL estimate → update card
+          - Every 5s : fetch_positions → Gate.io unrealised_pnl → authoritative correction
+        """
+        tick = 0
+        while not stop.is_set():
             try:
-                symbols = [s for s in self._slot_symbols if s is not None]
-                if symbols and self.exchange.is_connected:
-                    tickers = self.exchange.fetch_tickers(symbols)
-                    for sym, tick in tickers.items():
-                        price = float(tick.get("last") or tick.get("close") or 0)
-                        if not price:
-                            continue
-                        idx = self._find_slot(sym)
-                        if idx < 0:
-                            continue
-                        slot_data = self._slot_data[idx]
-                        if not slot_data:
-                            continue
+                if not self.exchange.is_connected:
+                    stop.wait(timeout=2.0)
+                    continue
 
-                        entry = float(slot_data.get("entry") or price)
-                        side = slot_data.get("side", "buy")
-                        sign = 1 if str(side).lower() == "buy" else -1
-                        pnl_pct = sign * (price - entry) / entry * 100 if entry else 0.0
-                        qty = float(slot_data.get("qty") or 0)
-                        pnl_usd = sign * qty * (price - entry) if qty and entry else 0.0
+                slot_data = self._slot_data[slot_idx]
+                if not slot_data:
+                    stop.wait(timeout=1.0)
+                    continue
 
-                        updated = dict(slot_data)
-                        updated["current"] = price
-                        updated["pnl_pct"] = pnl_pct
-                        updated["pnl_usd"] = pnl_usd
+                # Fast price update
+                ticker = self.exchange.fetch_ticker(symbol)
+                price = float(ticker.get("last") or ticker.get("close") or 0)
+                if not price:
+                    stop.wait(timeout=1.0)
+                    continue
 
-                        # Schedule UI update in main thread (thread-safe)
-                        self.frame.after(0, lambda i=idx, d=updated: self._update_slot(i, d))
+                entry    = float(slot_data.get("entry") or price)
+                side     = slot_data.get("side", "buy")
+                sign     = 1 if str(side).lower() == "buy" else -1
+                pnl_pct  = sign * (price - entry) / entry * 100 if entry else 0.0
+                notional = float(slot_data.get("notional") or 0)
+                qty      = float(slot_data.get("qty") or 0)
+                pnl_usd  = pnl_pct / 100.0 * notional if notional else sign * qty * (price - entry)
+
+                updated = dict(slot_data)
+                updated["current"] = price
+                updated["pnl_pct"] = pnl_pct
+                updated["pnl_usd"] = pnl_usd
+
+                # Gate.io authoritative refresh every 5s
+                tick += 1
+                if tick % 5 == 1:
+                    try:
+                        parts = symbol.split("/", 1)
+                        gate_contract = (
+                            f"{parts[0]}_{parts[1].split(':')[0]}"
+                            if "/" in symbol else symbol
+                        )
+                        for p in (self.exchange.fetch_positions() or []):
+                            if p.get("contract") == gate_contract:
+                                size = float(p.get("size") or 0)
+                                if size == 0:
+                                    break
+                                ep   = float(p.get("entry_price") or 0)
+                                upnl = float(p.get("unrealised_pnl") or 0)
+                                try:
+                                    cs = float(
+                                        self.exchange.get_market_info(symbol)
+                                        .get("contract_size") or 1.0
+                                    )
+                                except Exception:
+                                    cs = 1.0
+                                n = abs(size) * cs * (ep or price)
+                                updated["entry"]    = ep
+                                updated["qty"]      = abs(size)
+                                updated["notional"] = n
+                                updated["pnl_usd"]  = upnl
+                                updated["pnl_pct"]  = (upnl / n * 100) if n else 0.0
+                                break
+                    except Exception:
+                        pass
+
+                self.frame.after(0, lambda i=slot_idx, d=updated: self._update_slot(i, d))
+
             except Exception as e:
-                logger.debug(f"Price updater: {e}")
+                logger.debug(f"PosMon {symbol}: {e}")
 
-            # Update every 1 second for faster price updates
-            self._price_stop.wait(timeout=1.0)
+            stop.wait(timeout=1.0)
 
     def stop_bot(self) -> None:
         self._is_running = False
-        if hasattr(self, "_price_stop"):
-            self._price_stop.set()
+        for evt in list(self._pos_monitors.values()):
+            evt.set()
+        self._pos_monitors.clear()
         if self._engine:
             self._engine.stop()
             self._engine = None
@@ -617,11 +648,13 @@ class BotTab:
         self._slot_symbols = [None, None, None]
         self._slot_data = [{}, {}, {}]
 
+        self._save_settings()
+        self._save_history()
         self._start_btn.config(state="normal")
         self._stop_btn.config(state="disabled")
         self._rescan_btn.config(state="disabled")
-        self._bot_status_lbl.config(text="■ BOT STOPPED", fg=GREEN_DIM)
-        self._pos_section_lbl.config(text="━━━━━━━━━━  OPEN POSITIONS (0/3)  ━━━━━━━━━━")
+        self._bot_status_lbl.config(text="■ STOPPED", fg=GREEN_DIM)
+        self._pos_section_lbl.config(text="  OPEN POSITIONS  ·  0 / 3  ")
         self._emit_log("[AUTO] Bot stopped.")
 
     def _force_rescan(self) -> None:
@@ -648,62 +681,65 @@ class BotTab:
         def _do_sync():
             found = []
 
-            # Fetch FUTURES positions using CCXT (same as fetch_positions)
             try:
-                # Ensure futures mode
-                original_type = self.exchange.exchange.options.get("defaultType", "spot")
-                self.exchange.exchange.options["defaultType"] = "futures_usdt"
-                
-                positions = self.exchange.fetch_positions()
-                
-                # Restore
-                self.exchange.exchange.options["defaultType"] = original_type
-                
-                if positions:
-                    for p in positions:
-                        size = float(p.get("contracts") or 0)
-                        if size <= 0:
-                            continue
-                        
-                        contract = p.get("symbol", "").replace("/", "_")
-                        entry_price = float(p.get("entryPrice") or 0)
-                        unrealised_pnl = float(p.get("unrealizedPnl") or 0)
-                        
-                        # Fetch current price
-                        try:
-                            ticker = self.exchange.fetch_ticker(contract)
-                            current_price = float(ticker.get("last") or 0)
-                        except Exception:
-                            current_price = entry_price
+                positions = self.exchange.fetch_positions()  # uses gate-api SDK directly
 
-                        notional = size * current_price
-                        if notional < 2.0:
-                            continue  # dust
+                for p in (positions or []):
+                    size = float(p.get("size") or 0)
+                    if size == 0:
+                        continue
 
-                        position_value = size * entry_price
-                        pnl_pct = (unrealised_pnl / position_value * 100) if position_value else 0.0
+                    gate_contract = p.get("contract", "")  # e.g. "ACE_USDT"
+                    entry_price = float(p.get("entry_price") or 0)
+                    unrealised_pnl = float(p.get("unrealised_pnl") or 0)
 
-                        found.append({
-                            "symbol": contract,
-                            "side": "BUY" if size > 0 else "SELL",
-                            "qty": size,
-                            "entry": entry_price,
-                            "current": current_price,
-                            "pnl_usd": unrealised_pnl,
-                            "pnl_pct": pnl_pct,
-                            "sl_price": None,
-                            "tp_price": None,
-                        })
-                        self._emit_log(f"[SYNC] Futures: {contract} size={size} entry=${entry_price:.4f} PnL=${unrealised_pnl:.2f} ({pnl_pct:.2f}%)")
-                    
-                    if found:
-                        self._emit_log(f"[SYNC] Found {len(found)} FUTURES positions")
-                    else:
-                        self._emit_log("[SYNC] No open futures positions (size > 0)")
+                    # Convert Gate.io contract format to CCXT symbol for price fetching
+                    parts = gate_contract.split("_", 1)
+                    ccxt_symbol = f"{parts[0]}/{parts[1]}:{parts[1]}" if len(parts) == 2 else gate_contract
+
+                    # Fetch current price
+                    try:
+                        ticker = self.exchange.fetch_ticker(ccxt_symbol)
+                        current_price = float(ticker.get("last") or 0)
+                    except Exception:
+                        current_price = entry_price
+
+                    # Get contract_size for accurate notional
+                    try:
+                        minfo = self.exchange.get_market_info(ccxt_symbol)
+                        contract_size = float(minfo.get("contract_size") or 1.0)
+                    except Exception:
+                        contract_size = 1.0
+
+                    notional = abs(size) * contract_size * (entry_price or current_price)
+                    if notional < 2.0:
+                        continue  # dust
+
+                    pnl_pct = (unrealised_pnl / notional * 100) if notional else 0.0
+
+                    found.append({
+                        "symbol": ccxt_symbol,
+                        "side": "buy" if size > 0 else "sell",
+                        "qty": abs(size),
+                        "notional": notional,
+                        "entry": entry_price,
+                        "current": current_price,
+                        "pnl_usd": unrealised_pnl,
+                        "pnl_pct": pnl_pct,
+                        "sl_price": None,
+                        "tp_price": None,
+                    })
+                    self._emit_log(
+                        f"[SYNC] {gate_contract} size={size} entry=${entry_price:.4f} "
+                        f"PnL=${unrealised_pnl:.2f} ({pnl_pct:.2f}%)"
+                    )
+
+                if found:
+                    self._emit_log(f"[SYNC] Found {len(found)} futures positions")
                 else:
-                    self._emit_log("[SYNC] CCXT returned None for futures positions")
+                    self._emit_log("[SYNC] No open futures positions")
             except Exception as e:
-                self._emit_log(f"[SYNC] Futures fetch failed: {e}")
+                self._emit_log(f"[SYNC] Fetch failed: {e}")
 
             def _update():
                 # Clear all slots first, then repopulate
@@ -755,7 +791,7 @@ class BotTab:
             if not result.selected:
                 self._emit_log("[AUTO] No qualifying pairs found — will retry on next trigger")
                 self.frame.after(0, lambda: self._bot_status_lbl.config(
-                    text="▶ RUNNING — no signal", fg=GREEN_MID
+                    text="▶ NO SIGNAL", fg=GREEN_MID
                 ))
                 return
 
@@ -804,7 +840,7 @@ class BotTab:
             sel_str = ", ".join(ps.symbol for ps in result.selected)
             self._emit_log(f"[AUTO] Deployed configs: {sel_str}")
             self.frame.after(0, lambda: self._bot_status_lbl.config(
-                text=f"▶ AUTO BOT RUNNING", fg=GREEN_HI
+                text="▶ RUNNING", fg=GREEN_HI
             ))
 
         finally:
@@ -832,66 +868,92 @@ class BotTab:
 
     def _clear_slot(self, idx: int) -> None:
         """Reset a slot to empty state."""
+        symbol = self._slot_symbols[idx]
+        if symbol:
+            evt = self._pos_monitors.pop(symbol, None)
+            if evt:
+                evt.set()
         self._slot_symbols[idx] = None
         self._slot_data[idx] = {}
         w = self._card_frames[idx]
-        w["pair_lbl"].config(text="EMPTY", fg=GREEN_DIM)
-        w["side_lbl"].config(text="")
-        w["entry_lbl"].config(text="—", fg=WHITE_DIM)
-        w["current_lbl"].config(text="—", fg=CYAN_HI)
+        w["pair_lbl"].config(text="——  EMPTY  ——", fg=GREEN_DIM)
+        w["side_lbl"].config(text="", fg=GREEN_DIM)
+        w["current_lbl"].config(text="——", fg=CYAN_HI)
+        w["delta_lbl"].config(text="", fg=GREEN_DIM)
         w["pnl_lbl"].config(text="—", fg=GREEN_DIM)
         w["bar_lbl"].config(text="")
-        w["sl_lbl"].config(text="—")
-        w["tp_lbl"].config(text="—")
+        w["entry_lbl"].config(text="—", fg=WHITE_DIM)
+        w["sl_lbl"].config(text="—", fg=RED_HI)
+        w["tp_lbl"].config(text="—", fg=GREEN_MID)
+        w["anim_lbl"].config(text="")
         w["sell_btn"].config(state="disabled")
-        # Border back to dim
-        w["pair_lbl"].master.master.config(highlightbackground=GREEN_DIM)
+        w["card_frame"].config(highlightbackground=GREEN_DIM)
 
     def _update_slot(self, idx: int, data: dict) -> None:
         """Update card display for slot idx from position data dict."""
         self._slot_data[idx] = data
         w = self._card_frames[idx]
 
-        symbol = data.get("symbol", "")
-        side = data.get("side", "buy").upper()
-        entry = data.get("entry", 0.0)
+        symbol  = data.get("symbol", "")
+        side    = data.get("side", "buy").upper()
+        entry   = data.get("entry", 0.0)
         current = data.get("current", entry)
         pnl_usd = data.get("pnl_usd", 0.0)
         pnl_pct = data.get("pnl_pct", 0.0)
         sl_price = data.get("sl_price")
         tp_price = data.get("tp_price")
+        leverage = data.get("leverage", 1)
 
         pnl_color = GREEN_HI if pnl_usd >= 0 else RED_HI
-        pnl_sign = "+" if pnl_usd >= 0 else ""
+        pnl_sign  = "+" if pnl_usd >= 0 else ""
+        side_color = GREEN_HI if side == "BUY" else RED_HI
+        side_arrow = "▲" if side == "BUY" else "▼"
 
-        w["pair_lbl"].config(text=symbol, fg=GREEN_HI)
-        w["side_lbl"].config(
-            text=f"{'▲' if side == 'BUY' else '▼'} {side}",
-            fg=GREEN_HI if side == "BUY" else RED_HI,
-        )
         fp = self._fmt_price
-        w["entry_lbl"].config(text=fp(entry), fg=WHITE_DIM)
+
+        # Header
+        w["pair_lbl"].config(text=symbol, fg=CYAN_HI)
+
+        # Side + leverage
+        lev_str = f"  ×{leverage}" if leverage and int(leverage) > 1 else ""
+        w["side_lbl"].config(text=f"{side_arrow} {side}{lev_str}", fg=side_color)
+
+        # Live price
         w["current_lbl"].config(text=fp(current), fg=CYAN_HI)
+
+        # Delta from entry
+        if entry and entry > 0:
+            delta_pct = (current - entry) / entry * 100
+            d_sign = "▲ +" if delta_pct >= 0 else "▼ "
+            d_color = GREEN_HI if delta_pct >= 0 else RED_HI
+            w["delta_lbl"].config(text=f"{d_sign}{abs(delta_pct):.2f}%", fg=d_color)
+        else:
+            w["delta_lbl"].config(text="")
+
+        # P&L
         w["pnl_lbl"].config(
             text=f"{pnl_sign}${pnl_usd:,.2f}  ({pnl_sign}{pnl_pct:.2f}%)",
             fg=pnl_color,
         )
 
-        # PnL bar
-        bar_str, bar_color = self._pnl_bar(pnl_pct, data.get("sl_pct", 2.0), data.get("tp_pct", 3.0))
+        # Progress bar (wider for new card)
+        bar_str, bar_color = self._pnl_bar(pnl_pct, data.get("sl_pct", 2.0), data.get("tp_pct", 3.0), width=22)
         w["bar_lbl"].config(text=bar_str, fg=bar_color)
 
+        # Entry / SL / TP
+        w["entry_lbl"].config(text=fp(entry), fg=WHITE_DIM)
         if sl_price is not None:
             w["sl_lbl"].config(text=fp(sl_price))
         if tp_price is not None:
             w["tp_lbl"].config(text=fp(tp_price))
 
-        w["sell_btn"].config(state="normal")
         w["anim_lbl"].config(text="")
+        w["sell_btn"].config(state="normal")
 
-        # Border color: green if profit, red if loss
-        border_col = GREEN_MID if pnl_usd >= 0 else "#550000"
-        w["pair_lbl"].master.master.config(highlightbackground=border_col)
+        # Card border: bright green profit, dark red loss
+        w["card_frame"].config(
+            highlightbackground=GREEN_MID if pnl_usd >= 0 else "#660000"
+        )
 
     def _force_sell_slot(self, idx: int) -> None:
         symbol = self._slot_symbols[idx]
@@ -965,10 +1027,13 @@ class BotTab:
 
         # Assign to slot if new
         idx = self._find_slot(symbol)
-        if idx < 0:
+        is_new = idx < 0
+        if is_new:
             idx = self._assign_slot(symbol)
         if idx < 0:
             return  # all slots full, shouldn't happen
+        if is_new:
+            self._spawn_position_monitor(symbol, idx)
 
         # Compute sl/tp % for bar
         entry = data.get("entry", 0.0) or 1.0
@@ -1001,8 +1066,12 @@ class BotTab:
         side = slot_data.get("side", "buy")
         sign = 1 if str(side).lower() == "buy" else -1
         pnl_pct = sign * (price - entry) / entry * 100 if entry else 0.0
+        notional = float(slot_data.get("notional") or 0)
         qty = slot_data.get("qty", 0.0)
-        pnl_usd = sign * qty * (price - entry) if qty and entry else 0.0
+        if notional:
+            pnl_usd = pnl_pct / 100.0 * notional
+        else:
+            pnl_usd = sign * qty * (price - entry) if qty and entry else 0.0
 
         updated = dict(slot_data)
         updated["current"] = price
@@ -1230,16 +1299,14 @@ class BotTab:
 
     def _refresh_pos_header(self) -> None:
         count = sum(1 for s in self._slot_symbols if s is not None)
-        self._pos_section_lbl.config(
-            text=f"━━━━━━━━━━  OPEN POSITIONS ({count}/3)  ━━━━━━━━━━"
-        )
-        self._pos_count_lbl.config(text=f"Positions: {count}/3")
+        self._pos_section_lbl.config(text=f"  OPEN POSITIONS  ·  {count} / 3  ")
+        self._pos_count_lbl.config(text=f"{count} / 3")
 
     def _add_history_row(self, data: dict) -> None:
         pnl = data.get("pnl_usd", 0.0)
         tag = "win" if pnl > 0 else ("loss" if pnl < 0 else "flat")
         sign = "+" if pnl >= 0 else ""
-        ts = time.strftime("%H:%M:%S")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
         row = (
             ts,
             data.get("symbol", ""),
@@ -1251,18 +1318,103 @@ class BotTab:
             data.get("reason", ""),
         )
         self._hist_tree.insert("", 0, values=row, tags=(tag,))
-        self._trade_history.insert(0, data)
-        # Keep last 50
-        if len(self._trade_history) > 50:
-            self._trade_history = self._trade_history[:50]
+        # Store a copy with timestamp so it survives serialisation
+        record = dict(data)
+        record["time"] = ts
+        self._trade_history.insert(0, record)
+        # Keep last 200 in memory / on disk
+        if len(self._trade_history) > 200:
+            self._trade_history = self._trade_history[:200]
         children = self._hist_tree.get_children()
-        if len(children) > 50:
+        if len(children) > 200:
             self._hist_tree.delete(children[-1])
+        self._save_history()
 
     def _emit_log(self, msg: str) -> None:
         try:
             self.gui_queue.put_nowait({"type": "log", "data": msg})
         except queue.Full:
+            pass
+
+    # ================================================================== #
+    # PERSISTENCE
+    # ================================================================== #
+
+    def _save_settings(self) -> None:
+        """Persist current bot UI settings to disk."""
+        try:
+            data = {
+                "amount":      self._amount_entry.get(),
+                "sl_pct":      self._sl_entry.get(),
+                "tp_pct":      self._tp_entry.get(),
+                "leverage":    self._leverage_entry.get(),
+                "market_type": self._market_var.get(),
+                "min_vol":     self._minvol_var.get(),
+                "htf":         self._htf_var.get(),
+            }
+            _GATEBOT_DIR.mkdir(exist_ok=True)
+            _SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
+
+    def _load_settings(self) -> None:
+        """Restore bot UI settings from disk."""
+        try:
+            if not _SETTINGS_FILE.exists():
+                return
+            data = json.loads(_SETTINGS_FILE.read_text())
+            for key, entry in [
+                ("amount",   self._amount_entry),
+                ("sl_pct",   self._sl_entry),
+                ("tp_pct",   self._tp_entry),
+                ("leverage", self._leverage_entry),
+            ]:
+                if key in data:
+                    entry.delete(0, "end")
+                    entry.insert(0, str(data[key]))
+            if "market_type" in data:
+                self._market_var.set(data["market_type"])
+            if "min_vol" in data and data["min_vol"] in self._vol_map:
+                self._minvol_var.set(data["min_vol"])
+            if "htf" in data:
+                self._htf_var.set(bool(data["htf"]))
+        except Exception:
+            pass
+
+    def _save_history(self) -> None:
+        """Persist trade history (last 200 trades) to disk."""
+        try:
+            _GATEBOT_DIR.mkdir(exist_ok=True)
+            _HISTORY_FILE.write_text(json.dumps(self._trade_history[:200], indent=2))
+        except Exception:
+            pass
+
+    def _load_history(self) -> None:
+        """Restore trade history from disk into treeview."""
+        try:
+            if not _HISTORY_FILE.exists():
+                return
+            records = json.loads(_HISTORY_FILE.read_text())
+            if not isinstance(records, list):
+                return
+            self._trade_history = [r for r in records if isinstance(r, dict)][:200]
+            # Insert oldest-first so the newest row ends up at index 0 (top)
+            for rec in reversed(self._trade_history):
+                pnl = float(rec.get("pnl_usd", 0.0))
+                tag = "win" if pnl > 0 else ("loss" if pnl < 0 else "flat")
+                sign = "+" if pnl >= 0 else ""
+                row = (
+                    rec.get("time", "--:--:--"),
+                    rec.get("symbol", ""),
+                    rec.get("side", "").upper(),
+                    f"${float(rec.get('entry', 0)):.12f}",
+                    f"${float(rec.get('exit', 0)):.12f}",
+                    f"{sign}${pnl:.12f}",
+                    f"{sign}{float(rec.get('pnl_pct', 0)):.12f}%",
+                    rec.get("reason", ""),
+                )
+                self._hist_tree.insert("", 0, values=row, tags=(tag,))
+        except Exception:
             pass
 
     # ================================================================== #
@@ -1278,18 +1430,18 @@ class BotTab:
                 elapsed = int(time.time() - self._start_time)
                 h, rem = divmod(elapsed, 3600)
                 m, s = divmod(rem, 60)
-                self._uptime_lbl.config(text=f"Uptime: {h:02d}:{m:02d}:{s:02d}", fg=GREEN_MID)
+                self._uptime_lbl.config(text=f"{h:02d}:{m:02d}:{s:02d}", fg=GREEN_MID)
 
                 pnl_color = GREEN_HI if self._session_pnl >= 0 else RED_HI
                 sign = "+" if self._session_pnl >= 0 else ""
                 self._pnl_lbl.config(
-                    text=f"Session PnL: {sign}${self._session_pnl:.12f}", fg=pnl_color
+                    text=f"{sign}${self._session_pnl:.2f}", fg=pnl_color
                 )
 
                 total = self._win_count + self._loss_count
                 wr = f"{self._win_count / total * 100:.0f}%" if total > 0 else "--%"
                 self._wins_lbl.config(
-                    text=f"Wins: {self._win_count}  Losses: {self._loss_count}  Win Rate: {wr}",
+                    text=f"W:{self._win_count}  L:{self._loss_count}  {wr}",
                     fg=GREEN_MID,
                 )
         except Exception:
