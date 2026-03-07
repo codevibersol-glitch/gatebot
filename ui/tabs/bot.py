@@ -213,7 +213,7 @@ class BotTab:
 
         # Note: FUTURES ONLY
         tk.Label(
-            col, text="ℹ FUTURES ONLY mode enabled",
+            cfg_frame, text="ℹ FUTURES ONLY mode enabled",
             fg=GREEN_DIM, bg=BG, font=FONT_SMALL
         ).pack(pady=(4, 0))
 
