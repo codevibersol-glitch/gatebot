@@ -169,11 +169,20 @@ class ExchangeWrapper:
             mode = "Testnet" if testnet else "Live"
             logger.info(f"✓ Connected to Gate.io [{mode}, {product_type}] — {len(self._markets)} pairs")
 
-            # Initialize native gate-api SDK for futures operations
-            # DISABLED: gate-api SDK has timestamp header issues
-            # We'll use CCXT exclusively
-            self._futures_api = None
-            logger.info("Using CCXT for futures operations (gate-api SDK disabled)")
+            # Initialize gate-api SDK for futures operations (works with unified accounts)
+            if GATE_API_AVAILABLE and not testnet:
+                try:
+                    # gate-api SDK v2+ format
+                    gc = gate_api.Configuration()
+                    gc.host = "https://api.gateio.ws/api/v4"
+                    gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
+                    self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
+                    logger.info("✓ gate-api FuturesApi SDK initialized (unified account support)")
+                except Exception as e:
+                    logger.warning(f"gate-api SDK init failed: {e}")
+                    self._futures_api = None
+            else:
+                self._futures_api = None
 
             # Initialize MCP after successful CCXT connection
             if self.use_mcp and not self._mcp_initialized:
@@ -865,15 +874,20 @@ class ExchangeWrapper:
             if self.product_type == "spot":
                 trades = self.fetch_spot_trades(symbol, limit=100)
             else:
+                # For futures, use gate-api SDK or CCXT
                 trades = self.fetch_my_trades(symbol, limit=100)
             
-            # DEBUG: Log raw API response (spot only)
-            if self.product_type == "spot":
-                logger.info(f"[DEBUG] {symbol} - Raw trades from API: {len(trades) if trades else 0} trades")
-
             if not trades:
-                if self.product_type == "spot":
-                    logger.warning(f"[DEBUG] {symbol} - No trade history returned from API")
+                # No trade history - use current price as fallback
+                ticker = self.fetch_ticker(symbol)
+                current_price = float(ticker.get("last") or 0)
+                if current_price:
+                    return {
+                        "average_cost": current_price,
+                        "total_cost": 0,
+                        "trade_count": 0,
+                        "note": "No trade history - using current price"
+                    }
                 return {"error": "No trade history found"}
             
             # Calculate cost basis using FIFO method
@@ -1000,24 +1014,34 @@ class ExchangeWrapper:
         """Fetch personal trading history with PnL for each trade."""
         if not self.is_connected:
             return []
+        
+        # Method 1: Try gate-api SDK directly (works for unified accounts)
+        if self._futures_api:
+            try:
+                contract = self._ccxt_to_contract(symbol)
+                trades = self._futures_api.list_my_trades(
+                    settle="usdt",
+                    contract=contract,
+                    limit=limit
+                )
+                if trades:
+                    logger.info(f"Fetched {len(trades)} trades for {symbol} via gate-api")
+                    return list(trades)
+            except Exception as e:
+                logger.debug(f"gate-api fetch_my_trades failed: {e}")
+        
+        # Method 2: Try CCXT unified API
         try:
-            trades = self._with_retry(
-                self.exchange.futures_private_apiV4,
-                "GET",
-                "/futures/usdt/my_trades",
-                params={'contract': symbol.replace('/', '_'), 'limit': limit}
-            )
-            
+            # CCXT unified futures API
+            trades = self.exchange.fetch_my_trades(symbol, limit=limit)
             if trades:
-                # Each trade has: pnl, size, price, id, etc.
-                logger.info(f"Fetched {len(trades)} trades for {symbol}")
+                logger.info(f"Fetched {len(trades)} trades for {symbol} via CCXT")
                 return trades
-            return []
         except Exception as e:
-            # Suppress errors for futures - unified accounts don't support this endpoint yet
-            if "futures_private_apiV4" not in str(e):
-                logger.error(f"fetch_my_trades: {e}")
-            return []
+            logger.debug(f"CCXT fetch_my_trades failed: {e}")
+        
+        # No trades found (not an error - user may not have trades)
+        return []
 
     # ---- Leverage Management (Futures) -------------------------------
 
@@ -1028,7 +1052,7 @@ class ExchangeWrapper:
         return f"{base}_{quote}"
 
     def set_leverage(self, symbol: str, leverage: int, _margin_mode: str = "cross") -> bool:
-        """Set leverage for a futures position using native gate-api SDK."""
+        """Set leverage for a futures position using gate-api SDK."""
         if not self.is_connected:
             return False
         if ":USDT" not in symbol and ":USD" not in symbol:
@@ -1037,20 +1061,24 @@ class ExchangeWrapper:
         with self._lock:
             try:
                 contract = self._ccxt_to_contract(symbol)
+                
+                # Use gate-api SDK (works for unified accounts)
                 if self._futures_api:
-                    # leverage must be passed as a string per gate-api SDK spec
                     self._futures_api.update_position_leverage(
                         settle="usdt",
                         contract=contract,
-                        leverage=str(leverage),
+                        leverage=str(leverage)
                     )
+                    logger.info(f"✓ Set {leverage}x leverage for {contract} via gate-api")
+                    return True
                 else:
-                    # Fallback: CCXT (may fail when defaultType=spot)
-                    self._with_retry(self.exchange.set_leverage, leverage, symbol)
-                logger.info(f"Set {leverage}x leverage for {contract}")
-                return True
+                    # Fallback to CCXT
+                    self.exchange.set_leverage(leverage, symbol)
+                    logger.info(f"✓ Set {leverage}x leverage for {symbol} via CCXT")
+                    return True
+                    
             except Exception as e:
-                logger.error(f"set_leverage: {e}")
+                logger.error(f"set_leverage failed: {e}")
                 return False
 
     def get_max_leverage(self, symbol: str) -> int:
