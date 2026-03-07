@@ -694,18 +694,22 @@ class ExchangeWrapper:
             
             result = []
             for p in (positions or []):
+                size = float(p.get("contracts") or 0)
+                # CRITICAL: Filter out zero-size positions (not real positions)
+                if size == 0:
+                    continue
                 result.append({
                     "contract":       p.get("symbol", "").replace("/", "_"),
-                    "size":           float(p.get("contracts") or 0),
+                    "size":           size,
                     "entry_price":    str(p.get("entryPrice") or "0"),
                     "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
                     "leverage":       str(p.get("leverage") or "1"),
                 })
             
             if result:
-                logger.info(f"Fetched {len(result)} futures positions via CCXT")
+                logger.info(f"Fetched {len(result)} REAL futures positions (filtered from {len(positions) if positions else 0} total)")
             else:
-                logger.info("No futures positions found")
+                logger.info(f"No open futures positions found (API returned {len(positions) if positions else 0} contracts, all with size=0)")
             return result
             
         except Exception as e:
