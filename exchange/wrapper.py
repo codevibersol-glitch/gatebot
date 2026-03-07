@@ -1,13 +1,14 @@
 """
 gatebot/exchange/wrapper.py
-Production-ready Gate.io integration via CCXT.
+Production-ready Gate.io integration via CCXT + MCP.
 Thread-safe, retry-enabled, with proper testnet support.
+MCP integration for enhanced data fetching.
 """
 
+import math
 import threading
 import time
 import logging
-import math
 from typing import Optional, Dict, Any
 
 import pandas as pd
@@ -17,6 +18,21 @@ try:
     CCXT_AVAILABLE = True
 except ImportError:
     CCXT_AVAILABLE = False
+
+try:
+    import gate_api
+    GATE_API_AVAILABLE = True
+except ImportError:
+    GATE_API_AVAILABLE = False
+
+# MCP integration (optional)
+try:
+    from gatebot.mcp import get_adapter, is_mcp_available
+    MCP_AVAILABLE = True
+except ImportError:
+    MCP_AVAILABLE = False
+    logger = logging.getLogger("gatebot.exchange")
+    logger.warning("MCP module not available - install gatebot.mcp for MCP support")
 
 logger = logging.getLogger("gatebot.exchange")
 
@@ -35,7 +51,7 @@ class ExchangeWrapper:
     _RETRY_BASE = 0.5  # Start with 500ms
     _RATE_LIMIT_BUFFER = 0.9  # Use 90% of rate limit
 
-    def __init__(self) -> None:
+    def __init__(self, use_mcp: bool = False) -> None:
         self.exchange: Optional[object] = None
         self.is_connected: bool = False
         self.is_testnet: bool = False
@@ -47,6 +63,14 @@ class ExchangeWrapper:
         self._market_info: Dict[str, Any] = {}  # Cache market info
         self._last_request_time: float = 0
         self._request_count: int = 0
+        
+        # MCP integration
+        self.use_mcp = use_mcp and MCP_AVAILABLE
+        self.mcp_adapter = get_adapter() if self.use_mcp else None
+        self._mcp_initialized = False
+
+        # Native gate-api SDK for futures operations (set after connect)
+        self._futures_api: Optional[Any] = None
 
     # ---- Connection --------------------------------------------------
 
@@ -144,6 +168,31 @@ class ExchangeWrapper:
             self.is_connected = True
             mode = "Testnet" if testnet else "Live"
             logger.info(f"✓ Connected to Gate.io [{mode}, {product_type}] — {len(self._markets)} pairs")
+
+            # Initialize native gate-api SDK for futures operations
+            if GATE_API_AVAILABLE and not testnet:
+                try:
+                    # Try new gate-api API (v2+)
+                    try:
+                        gc = gate_api.Configuration()
+                        gc.host = "https://api.gateio.ws/api/v4"
+                        gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
+                        self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
+                    except (AttributeError, TypeError):
+                        # Fallback to old API (v1)
+                        gc = gate_api.Configuration(host="https://api.gateio.ws/api/v4")
+                        gc.api_key["apiv4id"] = api_key
+                        gc.api_key["apiv4secret"] = api_secret
+                        self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
+                    logger.info("gate-api FuturesApi initialized")
+                except Exception as e:
+                    logger.warning(f"gate-api init failed: {e}")
+                    self._futures_api = None
+
+            # Initialize MCP after successful CCXT connection
+            if self.use_mcp and not self._mcp_initialized:
+                self._init_mcp()
+
             return True, f"Connected [{mode}, {product_type}] — {len(self._markets)} pairs"
             
         except ccxt.AuthenticationError as e:
@@ -218,9 +267,10 @@ class ExchangeWrapper:
             for symbol in self.exchange.symbols:
                 market = self.exchange.market(symbol)
                 self._market_info[symbol] = {
-                    "min_cost": market.get("limits", {}).get("cost", {}).get("min", 0),
-                    "min_amount": market.get("limits", {}).get("amount", {}).get("min", 0),
-                    "min_price": market.get("limits", {}).get("price", {}).get("min", 0),
+                    "min_cost": market.get("limits", {}).get("cost", {}).get("min") or 0,
+                    "min_amount": market.get("limits", {}).get("amount", {}).get("min") or 0,
+                    "min_price": market.get("limits", {}).get("price", {}).get("min") or 0,
+                    "contract_size": market.get("contractSize") or 1.0,
                     "precision_amount": market.get("precision", {}).get("amount", 8),
                     "precision_price": market.get("precision", {}).get("price", 8),
                     "type": market.get("type", "spot"),
@@ -229,6 +279,66 @@ class ExchangeWrapper:
                 }
         except Exception as e:
             logger.error(f"Error caching market info: {e}")
+
+    def _init_mcp(self) -> None:
+        """Initialize MCP adapter for data fetching."""
+        if not self.use_mcp or self._mcp_initialized:
+            return
+        
+        try:
+            if self.mcp_adapter.initialize():
+                self._mcp_initialized = True
+                logger.info("✓ MCP Adapter initialized successfully")
+            else:
+                logger.warning("MCP Adapter initialization failed - falling back to CCXT only")
+                self.use_mcp = False
+        except Exception as e:
+            logger.warning(f"MCP init error: {e} - using CCXT only")
+            self.use_mcp = False
+
+    def get_mcp_stats(self) -> Optional[dict]:
+        """Get MCP statistics if available."""
+        if self.use_mcp and self.mcp_adapter:
+            return self.mcp_adapter.get_stats()
+        return None
+    
+    def disable_mcp(self) -> None:
+        """Permanently disable MCP and use CCXT only."""
+        if self.use_mcp and self.mcp_adapter:
+            self.mcp_adapter.client.disable()
+            self.use_mcp = False
+            logger.warning("MCP disabled - using CCXT only")
+    
+    def _fetch_with_timeout(self, func, *args, timeout: float = 3.0, default=None):
+        """
+        Execute a function with timeout using a worker thread.
+        Prevents MCP calls from blocking the trading loop.
+        """
+        import queue
+        
+        result_queue = queue.Queue()
+        
+        def worker():
+            try:
+                result = func(*args)
+                result_queue.put(('success', result))
+            except Exception as e:
+                result_queue.put(('error', e))
+        
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        
+        try:
+            status, result = result_queue.get(timeout=timeout)
+            if status == 'error':
+                raise result
+            return result
+        except queue.Empty:
+            logger.warning(f"MCP call timed out after {timeout}s - using fallback")
+            return default
+        except Exception as e:
+            logger.debug(f"MCP call failed: {e} - using fallback")
+            return default
 
     def disconnect(self) -> None:
         self._reset()
@@ -338,6 +448,24 @@ class ExchangeWrapper:
     def fetch_ticker(self, symbol: str) -> dict:
         if not self.is_connected:
             return {}
+        
+        # Try MCP first if available and initialized
+        if self.use_mcp and self._mcp_initialized:
+            try:
+                # Use timeout wrapper to prevent blocking (3 second max)
+                mcp_ticker = self._fetch_with_timeout(
+                    self.mcp_adapter.fetch_ticker,
+                    symbol,
+                    timeout=3.0,
+                    default=None
+                )
+                if mcp_ticker:
+                    logger.debug(f"MCP ticker success: {symbol}")
+                    return mcp_ticker
+            except Exception as mcp_error:
+                logger.debug(f"MCP ticker failed for {symbol}: {mcp_error}")
+        
+        # Fallback to CCXT
         try:
             return self._with_retry(self.exchange.fetch_ticker, symbol)
         except Exception as e:
@@ -367,11 +495,29 @@ class ExchangeWrapper:
                     limit: int = 200) -> pd.DataFrame:
         if not self.is_connected:
             return pd.DataFrame()
+        
+        # Try MCP first if available and initialized
+        if self.use_mcp and self._mcp_initialized:
+            try:
+                # Use timeout wrapper to prevent blocking (3 second max)
+                mcp_df = self._fetch_with_timeout(
+                    self.mcp_adapter.fetch_ohlcv,
+                    symbol, timeframe, limit,
+                    timeout=3.0,
+                    default=pd.DataFrame()
+                )
+                if mcp_df is not None and not mcp_df.empty:
+                    logger.debug(f"MCP OHLCV success: {symbol} ({len(mcp_df)} candles)")
+                    return mcp_df
+            except Exception as mcp_error:
+                logger.debug(f"MCP OHLCV failed for {symbol}: {mcp_error}")
+        
+        # Fallback to CCXT
         try:
             raw = self._with_retry(self.exchange.fetch_ohlcv, symbol, timeframe, limit=limit)
             if not raw or len(raw) == 0:
                 return pd.DataFrame()
-            
+
             df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
             df["ts"] = pd.to_datetime(df["ts"], unit="ms")
             df.set_index("ts", inplace=True)
@@ -397,22 +543,36 @@ class ExchangeWrapper:
         """Validate OHLCV data quality."""
         if df.empty or len(df) < 10:
             return False
-        
-        # Check for zero volume (stale data)
-        if df["volume"].iloc[-5:].sum() == 0:
+
+        # Require at least some volume in the last 40 bars (~3h on 5m).
+        # Last-5-bar check was too strict for futures where individual
+        # bars can be quiet even on active contracts.
+        if df["volume"].iloc[-40:].sum() == 0:
             return False
-        
-        # Check for extreme price gaps (>20% in one candle)
-        for i in range(1, len(df)):
-            gap = abs(df["close"].iloc[i] / df["close"].iloc[i-1] - 1)
-            if gap > 0.2:  # 20% gap
-                logger.warning(f"Extreme price gap detected: {gap:.2%}")
-        
+
         return True
 
     def fetch_order_book(self, symbol: str, limit: int = 10) -> dict:
         if not self.is_connected:
             return {"bids": [], "asks": []}
+        
+        # Try MCP first if available and initialized
+        if self.use_mcp and self._mcp_initialized:
+            try:
+                # Use timeout wrapper to prevent blocking (3 second max)
+                mcp_ob = self._fetch_with_timeout(
+                    self.mcp_adapter.fetch_order_book,
+                    symbol, limit,
+                    timeout=3.0,
+                    default={"bids": [], "asks": []}
+                )
+                if mcp_ob and (mcp_ob.get("bids") or mcp_ob.get("asks")):
+                    logger.debug(f"MCP orderbook success: {symbol}")
+                    return mcp_ob
+            except Exception as mcp_error:
+                logger.debug(f"MCP orderbook failed for {symbol}: {mcp_error}")
+        
+        # Fallback to CCXT
         try:
             ob = self._with_retry(self.exchange.fetch_order_book, symbol, limit)
             return {"bids": ob.get("bids", [])[:limit], "asks": ob.get("asks", [])[:limit]}
@@ -443,52 +603,383 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         try:
-            return self._with_retry(self.exchange.fetch_my_trades, symbol, limit=limit) or []
+            # For spot: use CCXT's fetch_my_trades
+            if self.product_type == "spot":
+                return self._with_retry(self.exchange.fetch_my_trades, symbol, limit=limit) or []
+            else:
+                # For futures: would need different endpoint
+                logger.warning(f"fetch_my_trades not supported for {self.product_type}")
+                return []
+        except Exception as e:
+            logger.error(f"fetch_my_trades: {e}")
+            return []
+    
+    def fetch_spot_trades(self, symbol: str, limit: int = 50) -> list:
+        """
+        Fetch spot trade history directly from Gate.io API.
+        Uses CCXT's privateSpotGetMyTrades method.
+        """
+        if not self.is_connected or self.product_type != "spot":
+            return []
+        
+        try:
+            # Convert symbol format: BTC3L/USDT → BTC3L_USDT
+            currency_pair = symbol.replace("/", "_")
+            
+            # Use CCXT's Gate.io specific method
+            raw_trades = self._with_retry(
+                self.exchange.privateSpotGetMyTrades,
+                params={
+                    "currency_pair": currency_pair,
+                    "limit": str(limit),
+                }
+            )
+            
+            if raw_trades:
+                logger.debug(f"Fetched {len(raw_trades)} raw trades for {symbol}")
+                # Log first trade for debugging
+                if raw_trades:
+                    logger.info(f"[DEBUG] {symbol} First raw trade: {raw_trades[0]}")
+                
+                # Convert to CCXT format
+                result = []
+                for trade in raw_trades:
+                    try:
+                        price = float(trade.get("price", 0) or 0)
+                        amount = float(trade.get("amount", 0) or 0)
+                        cost = price * amount
+                        
+                        result.append({
+                            "symbol": symbol,
+                            "side": trade.get("side", "buy"),
+                            "price": price,
+                            "amount": amount,
+                            "cost": cost,
+                            "timestamp": int(float(trade.get("create_time", 0) or 0)) * 1000,
+                            "id": str(trade.get("id", "")),
+                            "order_id": str(trade.get("order_id", "")),
+                            "fee_currency": trade.get("currency", "USDT"),
+                            "fee_amount": float(trade.get("fee", 0) or 0),
+                        })
+                    except (ValueError, TypeError) as parse_err:
+                        logger.warning(f"[DEBUG] {symbol} Failed to parse trade: {parse_err}, trade={trade}")
+                        continue
+                
+                logger.debug(f"Converted {len(result)} trades for {symbol}")
+                return result
+            return []
+            
+        except Exception as e:
+            logger.error(f"fetch_spot_trades: {e}")
+            import traceback
+            logger.error(f"fetch_spot_traces traceback: {traceback.format_exc()}")
+            return []
+
+    def fetch_positions(self) -> list:
+        """
+        Fetch all open positions from Gate.io futures with REAL PnL data.
+        Returns list of position dicts with unrealized_pnl, realised_pnl, etc.
+        """
+        if not self.is_connected:
+            return []
+        
+        # Try gate-api SDK first
+        if self._futures_api:
+            try:
+                raw = self._futures_api.list_positions(settle="usdt", holding=True)
+                result = []
+                for p in (raw or []):
+                    result.append({
+                        "contract":       p.contract,
+                        "size":           float(p.size or 0),
+                        "entry_price":    str(p.entry_price or "0"),
+                        "unrealised_pnl": str(p.unrealised_pnl or "0"),
+                        "leverage":       str(p.leverage or "1"),
+                    })
+                logger.info(f"Fetched {len(result)} futures positions via gate-api")
+                return result
+            except Exception as e:
+                logger.warning(f"gate-api fetch_positions failed: {e}")
+        
+        # Fallback: Use CCXT with futures context
+        try:
+            # Temporarily set exchange to futures mode
+            original_type = self.exchange.options.get("defaultType", "spot")
+            self.exchange.options["defaultType"] = "future"
+            
+            positions = self.exchange.fetch_positions()
+            
+            # Restore original type
+            self.exchange.options["defaultType"] = original_type
+            
+            result = []
+            for p in (positions or []):
+                result.append({
+                    "contract":       p.get("symbol", "").replace("/", "_"),
+                    "size":           float(p.get("contracts") or 0),
+                    "entry_price":    str(p.get("entryPrice") or "0"),
+                    "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
+                    "leverage":       str(p.get("leverage") or "1"),
+                })
+            
+            if result:
+                logger.info(f"Fetched {len(result)} futures positions via CCXT")
+            return result
+            
+        except Exception as e:
+            logger.error(f"CCXT fetch_positions failed: {e}")
+            return []
+    
+    def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
+        """
+        Verify a spot position against the exchange balance.
+        
+        Returns dict with:
+        - matches: bool (whether position matches)
+        - actual_qty: float (actual balance)
+        - current_price: float (current market price)
+        - current_value: float (current value in USD)
+        - difference: float (qty difference)
+        """
+        if not self.is_connected:
+            return {"error": "Not connected"}
+        
+        try:
+            # Get balance
+            balance = self.fetch_balance()
+            base_currency = symbol.split("/")[0]
+            base_info = balance.get(base_currency, {})
+            actual_qty = float(base_info.get("total", 0) or 0)
+            
+            # Get current price
+            ticker = self.fetch_ticker(symbol)
+            current_price = ticker.get('last', 0) if ticker else 0
+            current_value = actual_qty * current_price
+            
+            # Compare
+            qty_diff = actual_qty - expected_qty
+            matches = abs(qty_diff) < (expected_qty * 0.01)  # Within 1%
+            
+            result = {
+                "symbol": symbol,
+                "matches": matches,
+                "expected_qty": expected_qty,
+                "actual_qty": actual_qty,
+                "expected_entry": expected_entry,
+                "current_price": current_price,
+                "current_value": current_value,
+                "difference": qty_diff,
+                "difference_pct": (qty_diff / expected_qty * 100) if expected_qty > 0 else 0,
+            }
+            
+            if not matches:
+                logger.warning(
+                    f"Position mismatch for {symbol}: "
+                    f"expected={expected_qty}, actual={actual_qty}, "
+                    f"diff={qty_diff:.4f} ({result['difference_pct']:.2f}%)"
+                )
+            else:
+                logger.debug(f"Position verified for {symbol}: {actual_qty} @ ${current_price:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"verify_spot_position error: {e}")
+            return {"error": str(e)}
+    
+    def get_average_cost(self, symbol: str) -> dict:
+        """
+        Calculate the actual average cost basis for CURRENT holdings.
+        Uses FIFO method: matches buys with sells to find remaining cost basis.
+        """
+        if not self.is_connected:
+            return {"error": "Not connected"}
+        
+        try:
+            # For spot tokens, use direct Gate.io API
+            if self.product_type == "spot":
+                trades = self.fetch_spot_trades(symbol, limit=100)
+            else:
+                trades = self.fetch_my_trades(symbol, limit=100)
+            
+            # DEBUG: Log raw API response
+            logger.info(f"[DEBUG] {symbol} - Raw trades from API: {len(trades) if trades else 0} trades")
+            
+            if not trades:
+                logger.warning(f"[DEBUG] {symbol} - No trade history returned from API")
+                return {"error": "No trade history found"}
+            
+            # Calculate cost basis using FIFO method
+            # Track inventory: list of (qty, cost_per_unit) for remaining buys
+            inventory = []  # Remaining buy lots: [(qty, price), ...]
+            total_spent = 0.0  # Total spent on remaining position
+            
+            for trade in sorted(trades, key=lambda t: t.get('timestamp', 0)):
+                side = trade.get('side', '').lower()
+                qty = float(trade.get('amount', 0) or 0)
+                price = float(trade.get('price', 0) or 0)
+                
+                if qty <= 0 or price <= 0:
+                    continue
+                
+                if side == 'buy':
+                    # Add to inventory
+                    inventory.append([qty, price])  # [qty, price] (mutable)
+                    total_spent += qty * price
+                    logger.debug(f"[DEBUG] {symbol} BUY: +{qty} @ ${price} (total spent: ${total_spent:.4f})")
+                    
+                elif side == 'sell':
+                    # Remove from inventory (FIFO)
+                    remaining_to_sell = qty
+                    while remaining_to_sell > 0 and inventory:
+                        oldest_lot = inventory[0]
+                        if oldest_lot[0] <= remaining_to_sell:
+                            # Use up entire lot
+                            total_spent -= oldest_lot[0] * oldest_lot[1]
+                            remaining_to_sell -= oldest_lot[0]
+                            inventory.pop(0)
+                            logger.debug(f"[DEBUG] {symbol} SELL: -{oldest_lot[0]} from lot @ ${oldest_lot[1]}")
+                        else:
+                            # Partially use lot
+                            used = remaining_to_sell
+                            total_spent -= used * oldest_lot[1]
+                            oldest_lot[0] -= used
+                            remaining_to_sell = 0
+                            logger.debug(f"[DEBUG] {symbol} SELL: -{used} from lot @ ${oldest_lot[1]}")
+            
+            # Calculate average cost for remaining position
+            remaining_qty = sum(lot[0] for lot in inventory)
+            
+            if remaining_qty > 0 and total_spent > 0:
+                average_cost = total_spent / remaining_qty
+                
+                logger.info(
+                    f"[DEBUG] {symbol}: ✅ AVG COST = ${average_cost:.4f} | "
+                    f"Remaining Qty={remaining_qty:.4f} | Cost Basis=${total_spent:.2f} | "
+                    f"Inventory lots={len(inventory)}"
+                )
+                
+                return {
+                    "symbol": symbol,
+                    "average_cost": average_cost,
+                    "total_qty": remaining_qty,
+                    "total_cost": total_spent,
+                    "trade_count": len(inventory),
+                }
+            else:
+                logger.warning(f"[DEBUG] {symbol} - No remaining position from trade history")
+                return {"error": "No remaining position"}
+                
+        except Exception as e:
+            logger.error(f"[DEBUG] {symbol} - get_average_cost error: {e}")
+            import traceback
+            logger.error(f"[DEBUG] Traceback: {traceback.format_exc()}")
+            return {"error": str(e)}
+    
+    def fetch_position_pnl(self, symbol: str) -> dict:
+        """
+        Fetch PnL data for a specific position.
+        Returns: {unrealised_pnl, realised_pnl, entry_price, mark_price, size, etc.}
+        """
+        if not self.is_connected:
+            return {}
+        
+        try:
+            # Convert symbol format (BTC/USDT -> BTC_USDT)
+            contract = symbol.replace('/', '_').replace('USDT', 'USDT')
+            
+            position = self._with_retry(
+                self.exchange.futures_private_apiV4,
+                "GET",
+                f"/futures/usdt/positions/{contract}"
+            )
+            
+            if position:
+                logger.debug(f"Fetched PnL for {symbol}: unrealised={position.get('unrealised_pnl')}")
+                return position
+            return {}
+        except Exception as e:
+            logger.debug(f"fetch_position_pnl: {e}")
+            return {}
+    
+    def fetch_account_pnl(self) -> dict:
+        """
+        Fetch account-wide PnL data.
+        Returns: {unrealized_pnl, realized_pnl, total_balance, available, etc.}
+        """
+        if not self.is_connected:
+            return {}
+        try:
+            account = self._with_retry(
+                self.exchange.futures_private_apiV4,
+                "GET",
+                "/futures/usdt/accounts"
+            )
+            
+            if account:
+                return {
+                    'unrealized_pnl': float(account.get('unrealized_pnl', 0)),
+                    'realized_pnl': float(account.get('realized_pnl', 0)),
+                    'total_balance': float(account.get('total', 0)),
+                    'available': float(account.get('available', 0)),
+                    'position_margin': float(account.get('position_margin', 0)),
+                }
+            return {}
+        except Exception as e:
+            logger.error(f"fetch_account_pnl: {e}")
+            return {}
+    
+    def fetch_my_trades(self, symbol: str, limit: int = 50) -> list:
+        """Fetch personal trading history with PnL for each trade."""
+        if not self.is_connected:
+            return []
+        try:
+            trades = self._with_retry(
+                self.exchange.futures_private_apiV4,
+                "GET",
+                "/futures/usdt/my_trades",
+                params={'contract': symbol.replace('/', '_'), 'limit': limit}
+            )
+            
+            if trades:
+                # Each trade has: pnl, size, price, id, etc.
+                logger.info(f"Fetched {len(trades)} trades for {symbol}")
+                return trades
+            return []
         except Exception as e:
             logger.error(f"fetch_my_trades: {e}")
             return []
 
-    def fetch_positions(self) -> list:
-        if not self.is_connected:
-            return []
-        try:
-            return self._with_retry(self.exchange.fetch_positions) or []
-        except Exception:
-            return []
-
     # ---- Leverage Management (Futures) -------------------------------
 
-    def set_leverage(self, symbol: str, leverage: int, margin_mode: str = "cross") -> bool:
-        """
-        Set leverage for futures position.
-        
-        Args:
-            symbol: Trading pair (e.g., "BTC/USDT:USDT")
-            leverage: Leverage multiplier (1-100)
-            margin_mode: "cross" or "isolated"
-        """
-        if not self.is_connected or self.product_type == "spot":
+    def _ccxt_to_contract(self, symbol: str) -> str:
+        """Convert CCXT symbol 'ACE/USDT:USDT' → Gate.io contract 'ACE_USDT'."""
+        base = symbol.split("/")[0]
+        quote = symbol.split("/")[1].split(":")[0]
+        return f"{base}_{quote}"
+
+    def set_leverage(self, symbol: str, leverage: int, _margin_mode: str = "cross") -> bool:
+        """Set leverage for a futures position using native gate-api SDK."""
+        if not self.is_connected:
             return False
-        
+        if ":USDT" not in symbol and ":USD" not in symbol:
+            return False  # spot has no leverage
+
         with self._lock:
             try:
-                # Set margin mode
-                self._with_retry(
-                    self.exchange.set_margin_mode,
-                    margin_mode,
-                    symbol
-                )
-                
-                # Set leverage
-                self._with_retry(
-                    self.exchange.set_leverage,
-                    leverage,
-                    symbol
-                )
-                
-                logger.info(f"Set {leverage}x {margin_mode} leverage for {symbol}")
+                contract = self._ccxt_to_contract(symbol)
+                if self._futures_api:
+                    # leverage must be passed as a string per gate-api SDK spec
+                    self._futures_api.update_position_leverage(
+                        settle="usdt",
+                        contract=contract,
+                        leverage=str(leverage),
+                    )
+                else:
+                    # Fallback: CCXT (may fail when defaultType=spot)
+                    self._with_retry(self.exchange.set_leverage, leverage, symbol)
+                logger.info(f"Set {leverage}x leverage for {contract}")
                 return True
-                
             except Exception as e:
                 logger.error(f"set_leverage: {e}")
                 return False
@@ -518,63 +1009,54 @@ class ExchangeWrapper:
     def validate_order(self, symbol: str, side: str, amount: float, price: float = None) -> tuple:
         """
         Validate order parameters against exchange limits.
-        
+
         Returns:
             (is_valid, error_message, adjusted_amount, adjusted_price)
         """
         info = self.get_market_info(symbol)
-        
+
         if not self.is_connected:
             return False, "Not connected", 0, 0
-        
+
         # Get current price if not provided
         if price is None or price <= 0:
             ticker = self.fetch_ticker(symbol)
             price = ticker.get("last", 0) if ticker else 0
-            
+
         if price <= 0:
             return False, "Invalid price", 0, 0
-        
-        # Calculate notional value
+
+        # Check minimum cost
         notional = amount * price
-        
-        # Check minimum cost (Gate.io spot minimum ~$5)
         if info["min_cost"] > 0 and notional < info["min_cost"]:
             return False, f"Minimum order: ${info['min_cost']} (got ${notional:.2f})", 0, 0
-            
-        # Check minimum amount
+
+        # Floor-truncate to market's amount precision.
+        # Gate.io enforces per-token lot sizes (e.g. AKE allows max 2 decimal places).
+        # We ALWAYS truncate DOWN so we never try to sell more than the exchange allows.
+        # e.g. precision=2 → 15620.11871 becomes 15620.11 (the maximum tradeable amount)
+        precision = info.get("precision_amount", 8)
+        if isinstance(precision, (int, float)) and precision >= 0:
+            decimals = int(precision)
+            factor = 10 ** decimals
+            truncated = math.floor(amount * factor) / factor
+            if truncated != amount:
+                logger.debug(
+                    f"validate_order: floor-truncated {symbol} amount "
+                    f"{amount} → {truncated} (precision={decimals}dp)"
+                )
+            amount = truncated
+
+        # Re-check minimum amount after truncation
         if info["min_amount"] > 0 and amount < info["min_amount"]:
             return False, f"Minimum amount: {info['min_amount']} (got {amount})", 0, 0
-        
-        # Adjust precision - handle both int and float precision values
-        precision_amt = info.get("precision_amount", 8)
-        precision_prc = info.get("precision_price", 2)
-        
-        # If precision is very small (< 1), it's the actual precision value
-        # Convert to decimal places
-        if precision_amt < 1:
-            precision_amt = abs(int(math.log10(precision_amt))) if precision_amt > 0 else 8
-        elif precision_amt == 0:
-            precision_amt = 8
-        else:
-            precision_amt = int(precision_amt)
 
-        if precision_prc < 1:
-            precision_prc = abs(int(math.log10(precision_prc))) if precision_prc > 0 else 2
-        elif precision_prc == 0:
-            precision_prc = 2
-        else:
-            precision_prc = int(precision_prc)
-        
-        # Round to precision (cap at reasonable values)
-        adjusted_amount = round(amount, min(precision_amt, 8))
-        adjusted_price = round(price, min(precision_prc, 8))
-        
-        # Ensure amount is not rounded to zero
-        if adjusted_amount <= 0:
-            adjusted_amount = amount
-            
-        return True, "", adjusted_amount, adjusted_price
+        # Re-check minimum cost after truncation
+        notional = amount * price
+        if info["min_cost"] > 0 and notional < info["min_cost"]:
+            return False, f"Minimum order: ${info['min_cost']} (got ${notional:.2f})", 0, 0
+
+        return True, "", amount, price
 
     def place_order(self, symbol: str, side: str, order_type: str,
                     amount: float, price=None, params=None,
@@ -596,24 +1078,22 @@ class ExchangeWrapper:
         with self._lock:
             try:
                 order_params = params or {}
-                
+                is_futures = ":USDT" in symbol or ":USD" in symbol
+
                 # Add reduce-only for futures closes
-                if self.product_type != "spot":
+                if is_futures:
                     order_params["reduceOnly"] = order_params.get("reduceOnly", False)
-                
-                # Gate.io special handling for market orders
-                if order_type == "market" and self.product_type == "spot":
+
+                # Gate.io special handling for spot market orders only
+                if order_type == "market" and not is_futures:
                     order_params["type"] = "market"
                     order_params["account_type"] = "spot"
-                    
+
                     # For market BUY on Gate.io spot: need to pass cost in params
                     if side == "buy":
-                        # Get current price
                         if price is None:
                             ticker = self.fetch_ticker(symbol)
                             price = ticker.get('last', 0)
-                        
-                        # For Gate.io, pass cost as separate param
                         cost = adj_amount * price
                         order_params["cost"] = cost
                         logger.info(f"Market BUY: {symbol}, Cost: ${cost:.2f}")
@@ -629,12 +1109,12 @@ class ExchangeWrapper:
                     order_params
                 )
                 
-                # Place stop-loss if specified
-                if stop_loss_price and self.product_type != "spot":
+                # Place stop-loss if specified (futures only)
+                if stop_loss_price and is_futures:
                     self._place_stop_order(symbol, side, stop_loss_price, "stop_loss", adj_amount)
-                
-                # Place take-profit if specified
-                if take_profit_price and self.product_type != "spot":
+
+                # Place take-profit if specified (futures only)
+                if take_profit_price and is_futures:
                     self._place_stop_order(symbol, side, take_profit_price, "take_profit", adj_amount)
                 
                 logger.info(f"✓ ORDER {side.upper()} {adj_amount} {symbol} @ {adj_price or 'MARKET'} → id={order.get('id')}")
@@ -647,34 +1127,41 @@ class ExchangeWrapper:
                 logger.error(f"  Type: {order_type}, Price: {price}, Params: {params}")
                 return None
 
-    def _place_stop_order(self, symbol: str, side: str, trigger_price: float,
-                          stop_type: str, amount: float) -> Optional[dict]:
-        """Place stop-loss or take-profit order for futures."""
+    def _place_stop_order(self, symbol: str, _side: str, trigger_price: float,
+                          stop_type: str, _amount: float) -> Optional[dict]:
+        """Place exchange-side SL/TP via Gate.io price-triggered futures order."""
+        if not self._futures_api:
+            logger.debug(f"[STOP] gate-api unavailable, skipping {stop_type} for {symbol}")
+            return None
         try:
-            # Gate.io stop order parameters
-            params = {
-                "stopPrice": trigger_price,
-                "stop": stop_type,
-                "reduceOnly": True,
-            }
-            
-            close_side = "sell" if side == "buy" else "buy"
-            
-            order = self._with_retry(
-                self.exchange.create_order,
-                symbol,
-                "stop_market",
-                close_side,
-                amount,
-                None,
-                params
+            contract = self._ccxt_to_contract(symbol)
+            # rule 1 = price >= trigger (take-profit for longs)
+            # rule 2 = price <= trigger (stop-loss for longs)
+            rule = 1 if stop_type == "take_profit" else 2
+            initial = gate_api.FuturesInitialOrder(
+                contract=contract,
+                size=0,        # 0 = close entire position
+                price="0",     # market price
+                tif="ioc",
+                close=True,
+                reduce_only=True,
             )
-            
-            logger.info(f"✓ {stop_type.upper()} order: {trigger_price} for {symbol}")
-            return order
-            
+            trigger = gate_api.FuturesPriceTrigger(
+                strategy_type=0,
+                price_type=0,
+                price=str(round(trigger_price, 8)),
+                rule=rule,
+                expiration=86400,
+            )
+            order = gate_api.FuturesPriceTriggeredOrder(initial=initial, trigger=trigger)
+            resp = self._futures_api.create_price_triggered_order(
+                settle="usdt",
+                futures_price_triggered_order=order,
+            )
+            logger.info(f"✓ {stop_type.upper()} trigger placed @ {trigger_price} for {contract}")
+            return {"id": str(resp.id) if resp else None}
         except Exception as e:
-            logger.error(f"_place_stop_order: {e}")
+            logger.error(f"_place_stop_order ({stop_type}): {e}")
             return None
 
     def cancel_order(self, order_id: str, symbol: str) -> bool:
@@ -712,8 +1199,17 @@ class ExchangeWrapper:
         return self._markets
 
     def get_usdt_pairs(self) -> list:
-        """Get all USDT trading pairs."""
-        return [s for s in self._markets if "USDT" in s]
+        """Get all USDT spot trading pairs."""
+        return [s for s in self._markets if s.endswith("/USDT") and ":" not in s]
+
+    def get_futures_pairs(self) -> list:
+        """Get all USDT perpetual futures pairs (e.g. BTC/USDT:USDT on Gate.io).
+        Uses the full exchange symbol list so this works even when connected as spot."""
+        try:
+            all_symbols = list(self.exchange.symbols or [])
+        except Exception:
+            all_symbols = self._markets
+        return sorted([s for s in all_symbols if "/USDT:USDT" in s])
 
     def get_low_minimum_pairs(self, max_min_cost: float = 5.0) -> list:
         """
