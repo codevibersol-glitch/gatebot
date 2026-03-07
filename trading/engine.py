@@ -131,7 +131,7 @@ class BotEngine:
 
         # Telegram position summary
         self._last_summary_time: float = 0
-        self._summary_interval: int = 150  # 2.5 minutes (150 seconds)
+        self._summary_interval: int = 0  # DISABLED - Telegram summaries turned off
         self._summary_sent: bool = False
 
     # ------------------------------------------------------------------ #
