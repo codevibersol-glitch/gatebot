@@ -170,17 +170,10 @@ class ExchangeWrapper:
             logger.info(f"✓ Connected to Gate.io [{mode}, {product_type}] — {len(self._markets)} pairs")
 
             # Initialize native gate-api SDK for futures operations
-            if GATE_API_AVAILABLE and not testnet:
-                try:
-                    # gate-api SDK v2+ format
-                    gc = gate_api.Configuration()
-                    gc.host = "https://api.gateio.ws/api/v4"
-                    gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
-                    self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
-                    logger.info("✓ gate-api FuturesApi SDK initialized")
-                except Exception as e:
-                    logger.warning(f"gate-api SDK init failed: {e}")
-                    self._futures_api = None
+            # DISABLED: gate-api SDK has timestamp header issues
+            # We'll use CCXT exclusively
+            self._futures_api = None
+            logger.info("Using CCXT for futures operations (gate-api SDK disabled)")
 
             # Initialize MCP after successful CCXT connection
             if self.use_mcp and not self._mcp_initialized:
@@ -691,43 +684,50 @@ class ExchangeWrapper:
 
     def fetch_positions(self, params: dict = None) -> list:
         """
-        Fetch all open positions from Gate.io futures with REAL PnL data.
-        Returns list of position dicts with unrealized_pnl, realised_pnl, etc.
+        Fetch all open positions from Gate.io futures.
+        Uses CCXT with proper futures configuration.
         """
         if not self.is_connected:
             return []
         
-        # Use gate-api SDK directly (most reliable for futures)
-        if self._futures_api:
-            try:
-                logger.info("[DEBUG] Using gate-api SDK for futures positions...")
-                raw = self._futures_api.list_positions(settle="usdt", holding=True)
-                
-                result = []
-                for p in (raw or []):
-                    size = float(p.size or 0)
-                    if size == 0:
-                        continue
-                    result.append({
-                        "contract":       p.contract.replace("_", "/"),
-                        "size":           size,
-                        "entry_price":    str(p.entry_price or "0"),
-                        "unrealised_pnl": str(p.unrealised_pnl or "0"),
-                        "leverage":       str(p.leverage or "1"),
-                    })
-                
-                if result:
-                    logger.info(f"Fetched {len(result)} REAL futures positions via gate-api SDK")
-                else:
-                    logger.info(f"No open futures positions (API returned {len(raw) if raw else 0} contracts)")
-                return result
-                
-            except Exception as e:
-                logger.error(f"gate-api SDK failed: {e}")
-        
-        # Fallback: CCXT
-        logger.warning("gate-api SDK unavailable, CCXT fallback will likely fail for futures")
-        return []
+        # Use CCXT with futures type explicitly set
+        try:
+            # Ensure exchange is in futures mode
+            original_type = self.exchange.options.get("defaultType", "spot")
+            self.exchange.options["defaultType"] = "futures_usdt"
+            
+            # Fetch positions
+            positions = self.exchange.fetch_positions()
+            
+            # Restore original
+            self.exchange.options["defaultType"] = original_type
+            
+            if positions is None:
+                logger.warning("CCXT returned None for futures positions")
+                return []
+            
+            result = []
+            for p in positions:
+                size = float(p.get("contracts") or 0)
+                if size == 0:
+                    continue
+                result.append({
+                    "contract":       p.get("symbol", "").replace("/", "_"),
+                    "size":           size,
+                    "entry_price":    str(p.get("entryPrice") or "0"),
+                    "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
+                    "leverage":       str(p.get("leverage") or "1"),
+                })
+            
+            if result:
+                logger.info(f"Fetched {len(result)} REAL futures positions via CCXT")
+            else:
+                logger.info(f"No open futures positions (API returned {len(positions)} contracts)")
+            return result
+            
+        except Exception as e:
+            logger.error(f"fetch_positions failed: {e}")
+            return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
         """

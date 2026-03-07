@@ -648,18 +648,26 @@ class BotTab:
         def _do_sync():
             found = []
 
-            # Fetch FUTURES positions using gate-api SDK (same as fetch_positions)
+            # Fetch FUTURES positions using CCXT (same as fetch_positions)
             try:
-                if self.exchange._futures_api:
-                    raw = self.exchange._futures_api.list_positions(settle="usdt", holding=True)
-                    for p in (raw or []):
-                        size = float(p.size or 0)
+                # Ensure futures mode
+                original_type = self.exchange.options.get("defaultType", "spot")
+                self.exchange.options["defaultType"] = "futures_usdt"
+                
+                positions = self.exchange.fetch_positions()
+                
+                # Restore
+                self.exchange.options["defaultType"] = original_type
+                
+                if positions:
+                    for p in positions:
+                        size = float(p.get("contracts") or 0)
                         if size <= 0:
-                            continue  # Skip zero-size
+                            continue
                         
-                        contract = p.contract.replace("_", "/")
-                        entry_price = float(p.entry_price or 0)
-                        unrealised_pnl = float(p.unrealised_pnl or 0)
+                        contract = p.get("symbol", "").replace("/", "_")
+                        entry_price = float(p.get("entryPrice") or 0)
+                        unrealised_pnl = float(p.get("unrealizedPnl") or 0)
                         
                         # Fetch current price
                         try:
@@ -693,7 +701,7 @@ class BotTab:
                     else:
                         self._emit_log("[SYNC] No open futures positions (size > 0)")
                 else:
-                    self._emit_log("[SYNC] gate-api SDK not initialized")
+                    self._emit_log("[SYNC] CCXT returned None for futures positions")
             except Exception as e:
                 self._emit_log(f"[SYNC] Futures fetch failed: {e}")
 
