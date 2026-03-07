@@ -687,20 +687,26 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         
+        logger.info("[DEBUG] fetch_positions: Starting futures position fetch...")
+        
         # Skip gate-api (has timestamp header issues) - use CCXT directly
-        # Fallback: Use CCXT with futures context
         try:
             # Temporarily set exchange to futures mode
             original_type = self.exchange.options.get("defaultType", "spot")
+            logger.info(f"[DEBUG] fetch_positions: Original type={original_type}, switching to 'future'")
             self.exchange.options["defaultType"] = "future"
             
+            logger.info("[DEBUG] fetch_positions: Calling exchange.fetch_positions()...")
             positions = self.exchange.fetch_positions()
+            logger.info(f"[DEBUG] fetch_positions: Raw result type={type(positions)}, length={len(positions) if positions else 0}")
             
             # Restore original type
             self.exchange.options["defaultType"] = original_type
+            logger.info(f"[DEBUG] fetch_positions: Restored original type={original_type}")
             
             result = []
             for p in (positions or []):
+                logger.info(f"[DEBUG] Position raw data: {p}")
                 result.append({
                     "contract":       p.get("symbol", "").replace("/", "_"),
                     "size":           float(p.get("contracts") or 0),
@@ -711,10 +717,14 @@ class ExchangeWrapper:
             
             if result:
                 logger.info(f"Fetched {len(result)} futures positions via CCXT")
+            else:
+                logger.warning("[DEBUG] fetch_positions: No positions found - account may have no open futures positions")
             return result
             
         except Exception as e:
             logger.error(f"CCXT fetch_positions failed: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
             return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
