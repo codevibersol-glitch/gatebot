@@ -211,10 +211,9 @@ class BotTab:
             font=("Courier", 9), relief="flat",
         ).pack(side="left", padx=(14, 0))
 
-        # Note label
+        # Note: FUTURES ONLY
         tk.Label(
-            cfg_frame, 
-            text="ℹ Product type can be switched anytime — affects new positions only",
+            col, text="ℹ FUTURES ONLY mode enabled",
             fg=GREEN_DIM, bg=BG, font=FONT_SMALL
         ).pack(pady=(4, 0))
 
@@ -639,123 +638,72 @@ class BotTab:
         ).start()
 
     def _sync_wallet(self) -> None:
-        """Fetch actual wallet holdings from API (spot + futures) and show any non-dust positions (>$2) in the cards."""
+        """Fetch FUTURES positions and show in cards."""
         if not self.exchange.is_connected:
             self._emit_log("[SYNC] Not connected to exchange")
             return
-        self._emit_log("[SYNC] Fetching wallet holdings from Gate.io (spot + futures)...")
+        self._emit_log("[SYNC] Fetching FUTURES positions...")
         self._sync_btn.config(state="disabled", text="[ ⟳  SYNCING... ]")
 
         def _do_sync():
-            _QUOTE = {"USDT", "USDC", "BTC", "ETH", "BNB", "BUSD", "DAI", "EUR", "USD"}
             found = []
 
-            # 1. Fetch FUTURES positions using SAME method as bot loop (CCXT)
+            # Fetch FUTURES positions using gate-api SDK (same as fetch_positions)
             try:
-                futures_positions = self.exchange.fetch_positions({"settle": "usdt"})
-                for pos in futures_positions:
-                    # CCXT format: contracts, entryPrice, unrealizedPnl
-                    size = float(pos.get("contracts") or 0)
-                    if size <= 0:
-                        continue  # Skip zero-size (not real positions)
-                    
-                    contract = pos.get("symbol", "").replace("/", "_")
-                    entry_price = float(pos.get("entryPrice") or 0)
-                    unrealised_pnl = float(pos.get("unrealizedPnl") or 0)
-                    leverage = pos.get("leverage", "1")
-                    
-                    # Fetch current price for display
-                    contract_display = contract.replace("_", "/")
-                    try:
-                        ticker = self.exchange.fetch_ticker(contract_display)
-                        current_price = float(ticker.get("last") or 0)
-                    except Exception:
-                        current_price = entry_price
+                if self.exchange._futures_api:
+                    raw = self.exchange._futures_api.list_positions(settle="usdt", holding=True)
+                    for p in (raw or []):
+                        size = float(p.size or 0)
+                        if size <= 0:
+                            continue  # Skip zero-size
+                        
+                        contract = p.contract.replace("_", "/")
+                        entry_price = float(p.entry_price or 0)
+                        unrealised_pnl = float(p.unrealised_pnl or 0)
+                        
+                        # Fetch current price
+                        try:
+                            ticker = self.exchange.fetch_ticker(contract)
+                            current_price = float(ticker.get("last") or 0)
+                        except Exception:
+                            current_price = entry_price
 
-                    notional = size * current_price
-                    if notional < 2.0:
-                        continue  # dust
-
-                    # Calculate PnL % based on position value
-                    position_value = size * entry_price
-                    pnl_pct = (unrealised_pnl / position_value * 100) if position_value else 0.0
-
-                    found.append({
-                        "symbol": contract_display,
-                        "side": "BUY" if size > 0 else "SELL",
-                        "qty": size,
-                        "entry": entry_price,
-                        "current": current_price,
-                        "pnl_usd": unrealised_pnl,
-                        "pnl_pct": pnl_pct,
-                        "sl_price": None,
-                        "tp_price": None,
-                    })
-                    self._emit_log(f"[SYNC] Futures: {contract_display} size={size} entry=${entry_price:.4f} PnL=${unrealised_pnl:.2f} ({pnl_pct:.2f}%)")
-            except Exception as e:
-                self._emit_log(f"[SYNC] Futures fetch failed: {e}")
-            
-            # 2. Fetch SPOT holdings
-            try:
-                balance = self.exchange.fetch_balance()
-                for currency, info in balance.items():
-                    if currency in _QUOTE:
-                        continue
-                    total = float(info.get("total") or info.get("free") or 0)
-                    if total <= 0:
-                        continue
-                    symbol = f"{currency}/USDT"
-                    
-                    # Skip if already found in futures
-                    if any(f["symbol"] == symbol for f in found):
-                        continue
-                    
-                    try:
-                        ticker = self.exchange.fetch_ticker(symbol)
-                        price = float(ticker.get("last") or 0)
-                        if not price:
-                            continue
-                        notional = total * price
+                        notional = size * current_price
                         if notional < 2.0:
                             continue  # dust
-                        # Try to get real avg cost
-                        entry = price
-                        pnl_usd = total * (price - entry)
-                        pnl_pct = 0.0
-                        try:
-                            cost_info = self.exchange.get_average_cost(symbol)
-                            if cost_info.get("average_cost"):
-                                entry = cost_info["average_cost"]
-                                pnl_usd = total * (price - entry)
-                                pnl_pct = (price - entry) / entry * 100 if entry else 0.0
-                        except Exception:
-                            pass
+
+                        position_value = size * entry_price
+                        pnl_pct = (unrealised_pnl / position_value * 100) if position_value else 0.0
+
                         found.append({
-                            "symbol": symbol,
-                            "side": "BUY",
-                            "qty": total,
-                            "entry": entry,
-                            "current": price,
-                            "pnl_usd": pnl_usd,
+                            "symbol": contract,
+                            "side": "BUY" if size > 0 else "SELL",
+                            "qty": size,
+                            "entry": entry_price,
+                            "current": current_price,
+                            "pnl_usd": unrealised_pnl,
                             "pnl_pct": pnl_pct,
                             "sl_price": None,
                             "tp_price": None,
                         })
-                        self._emit_log(f"[SYNC] Spot: {symbol} qty={total} entry=${entry:.4f} PnL=${pnl_usd:.2f}")
-                    except Exception:
-                        continue
+                        self._emit_log(f"[SYNC] Futures: {contract} size={size} entry=${entry_price:.4f} PnL=${unrealised_pnl:.2f} ({pnl_pct:.2f}%)")
+                    
+                    if found:
+                        self._emit_log(f"[SYNC] Found {len(found)} FUTURES positions")
+                    else:
+                        self._emit_log("[SYNC] No open futures positions (size > 0)")
+                else:
+                    self._emit_log("[SYNC] gate-api SDK not initialized")
             except Exception as e:
-                self._emit_log(f"[SYNC] Spot fetch failed: {e}")
+                self._emit_log(f"[SYNC] Futures fetch failed: {e}")
 
             def _update():
-                # Clear all slots first, then repopulate from wallet
+                # Clear all slots first, then repopulate
                 for i in range(3):
                     self._clear_slot(i)
                 self._slot_symbols = [None, None, None]
                 for pos_data in found[:3]:
                     self.on_position_update(pos_data)
-                n = len(found)
-                self._emit_log(f"[SYNC] Found {n} holding(s) above $2")
                 self._sync_btn.config(state="normal", text="[ ⟳  SYNC WALLET ]")
 
             self.frame.after(0, _update)

@@ -55,7 +55,7 @@ class ExchangeWrapper:
         self.exchange: Optional[object] = None
         self.is_connected: bool = False
         self.is_testnet: bool = False
-        self.product_type: str = "unified"  # UNIFIED ACCOUNT - supports both spot and futures
+        self.product_type: str = "futures_usdt"  # FUTURES ONLY
         self._api_key: str = ""
         self._api_secret: str = ""
         self._lock = threading.Lock()
@@ -74,7 +74,7 @@ class ExchangeWrapper:
 
     # ---- Connection --------------------------------------------------
 
-    def connect(self, api_key: str, api_secret: str, testnet: bool, product_type: str = "unified") -> tuple:
+    def connect(self, api_key: str, api_secret: str, testnet: bool, product_type: str = "futures_usdt") -> tuple:
         if not CCXT_AVAILABLE:
             return False, "ccxt not installed. Run: pip install ccxt"
         try:
@@ -83,10 +83,10 @@ class ExchangeWrapper:
             self.is_testnet = testnet
             self.product_type = product_type
 
-            # Configure exchange type - ALWAYS enable unified account for futures access
+            # Configure exchange for FUTURES ONLY
             options = {
-                "defaultType": product_type,
-                "unifiedAccount": True,  # CRITICAL: Enable unified account
+                "defaultType": "futures_usdt",
+                "unifiedAccount": True,  # Required for futures API access
             }
 
             # Build config
@@ -172,26 +172,15 @@ class ExchangeWrapper:
             # Initialize native gate-api SDK for futures operations
             if GATE_API_AVAILABLE and not testnet:
                 try:
-                    # Try new gate-api API (v2+)
-                    try:
-                        gc = gate_api.Configuration()
-                        gc.host = "https://api.gateio.ws/api/v4"
-                        gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
-                        self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
-                    except (AttributeError, TypeError):
-                        # Fallback to old API (v1)
-                        gc = gate_api.Configuration(host="https://api.gateio.ws/api/v4")
-                        gc.api_key["apiv4id"] = api_key
-                        gc.api_key["apiv4secret"] = api_secret
-                        self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
-                    logger.info("gate-api FuturesApi initialized")
+                    # gate-api SDK v2+ format
+                    gc = gate_api.Configuration()
+                    gc.host = "https://api.gateio.ws/api/v4"
+                    gc.api_key = {"apiv4id": api_key, "apiv4secret": api_secret}
+                    self._futures_api = gate_api.FuturesApi(gate_api.ApiClient(gc))
+                    logger.info("✓ gate-api FuturesApi SDK initialized")
                 except Exception as e:
-                    logger.warning(f"gate-api init failed: {e}")
+                    logger.warning(f"gate-api SDK init failed: {e}")
                     self._futures_api = None
-            
-            # If gate-api failed, we'll use CCXT for futures operations
-            if not self._futures_api:
-                logger.info("Futures operations will use CCXT fallback")
 
             # Initialize MCP after successful CCXT connection
             if self.use_mcp and not self._mcp_initialized:
@@ -708,66 +697,37 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         
-        # Method 1: Try unified account API (for unified accounts)
-        try:
-            logger.info("[DEBUG] Trying unified account positions API...")
-            
-            # For unified accounts, use portfolio margin API
-            response = self.exchange.privateGetPortfolioMarginPositions()
-            logger.info(f"[DEBUG] Unified API returned: {type(response)}, len={len(response) if response else 0}")
-            
-            result = []
-            for p in (response or []):
-                size = float(p.get("size") or 0)
-                if size == 0:
-                    continue
-                result.append({
-                    "contract":       p.get("market", "").replace("_", "/"),
-                    "size":           size,
-                    "entry_price":    str(p.get("entry_price") or "0"),
-                    "unrealised_pnl": str(p.get("unrealised_pnl") or "0"),
-                    "leverage":       str(p.get("leverage") or "1"),
-                })
-            
-            if result:
-                logger.info(f"Fetched {len(result)} REAL futures positions via unified API")
-                return result
-            else:
-                logger.info("No positions in unified account")
+        # Use gate-api SDK directly (most reliable for futures)
+        if self._futures_api:
+            try:
+                logger.info("[DEBUG] Using gate-api SDK for futures positions...")
+                raw = self._futures_api.list_positions(settle="usdt", holding=True)
                 
-        except (AttributeError, Exception) as e:
-            logger.debug(f"Unified API not available: {e}")
+                result = []
+                for p in (raw or []):
+                    size = float(p.size or 0)
+                    if size == 0:
+                        continue
+                    result.append({
+                        "contract":       p.contract.replace("_", "/"),
+                        "size":           size,
+                        "entry_price":    str(p.entry_price or "0"),
+                        "unrealised_pnl": str(p.unrealised_pnl or "0"),
+                        "leverage":       str(p.leverage or "1"),
+                    })
+                
+                if result:
+                    logger.info(f"Fetched {len(result)} REAL futures positions via gate-api SDK")
+                else:
+                    logger.info(f"No open futures positions (API returned {len(raw) if raw else 0} contracts)")
+                return result
+                
+            except Exception as e:
+                logger.error(f"gate-api SDK failed: {e}")
         
-        # Method 2: Try CCXT standard fetch_positions
-        try:
-            logger.info("[DEBUG] Trying CCXT fetch_positions...")
-            fetch_params = params or {"settle": "usdt"}
-            positions = self.exchange.fetch_positions(params=fetch_params)
-            
-            if positions is None:
-                logger.warning("CCXT returned None")
-                return []
-            
-            result = []
-            for p in positions:
-                size = float(p.get("contracts") or 0)
-                if size == 0:
-                    continue
-                result.append({
-                    "contract":       p.get("symbol", "").replace("/", "_"),
-                    "size":           size,
-                    "entry_price":    str(p.get("entryPrice") or "0"),
-                    "unrealised_pnl": str(p.get("unrealizedPnl") or "0"),
-                    "leverage":       str(p.get("leverage") or "1"),
-                })
-            
-            if result:
-                logger.info(f"Fetched {len(result)} REAL futures positions via CCXT")
-            return result
-            
-        except Exception as e:
-            logger.error(f"All methods failed: {e}")
-            return []
+        # Fallback: CCXT
+        logger.warning("gate-api SDK unavailable, CCXT fallback will likely fail for futures")
+        return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
         """

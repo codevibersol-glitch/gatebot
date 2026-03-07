@@ -76,9 +76,9 @@ class AuthTab:
                 command=self._on_mode_change,
             ).pack(side="left", padx=6)
 
-        # Note: Product type can be changed in BOT tab after connection
+        # Note: FUTURES ONLY
         tk.Label(
-            col, text="ℹ UNIFIED ACCOUNT: Trade both SPOT & FUTURES",
+            col, text="ℹ FUTURES ONLY: Trading USDT perpetuals",
             fg=GREEN_DIM, bg=BG, font=FONT_SMALL
         ).pack(pady=(8, 0))
 
@@ -193,8 +193,8 @@ class AuthTab:
         api_key = self._key_var.get().strip()
         api_secret = self._secret_var.get().strip()
         testnet = self._mode_var.get() == "testnet"
-        # UNIFIED ACCOUNT - supports both spot and futures
-        product_type = "unified"
+        # FUTURES ONLY
+        product_type = "futures_usdt"
 
         if not api_key or not api_secret:
             self._status_lbl.config(text="✗ API key and secret required", fg=RED_HI)
