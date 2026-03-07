@@ -649,37 +649,40 @@ class BotTab:
         def _do_sync():
             _QUOTE = {"USDT", "USDC", "BTC", "ETH", "BNB", "BUSD", "DAI", "EUR", "USD"}
             found = []
-            
-            # 1. Fetch FUTURES positions first
+
+            # 1. Fetch FUTURES positions using SAME method as bot loop (CCXT)
             try:
-                futures_positions = self.exchange.fetch_positions()
+                futures_positions = self.exchange.fetch_positions(params={"settle": "usdt"})
                 for pos in futures_positions:
-                    contract = pos.get('contract', '').replace('_', '/')
-                    if not contract:
-                        continue
-                    size = float(pos.get('size') or 0)
+                    # CCXT format: contracts, entryPrice, unrealizedPnl
+                    size = float(pos.get("contracts") or 0)
                     if size <= 0:
-                        continue
-                    entry_price = float(pos.get('entry_price') or 0)
-                    current_price = entry_price  # Will be updated by price fetch
-                    unrealised_pnl = float(pos.get('unrealised_pnl') or 0)
+                        continue  # Skip zero-size (not real positions)
                     
-                    # Fetch current price
+                    contract = pos.get("symbol", "").replace("/", "_")
+                    entry_price = float(pos.get("entryPrice") or 0)
+                    unrealised_pnl = float(pos.get("unrealizedPnl") or 0)
+                    leverage = pos.get("leverage", "1")
+                    
+                    # Fetch current price for display
+                    contract_display = contract.replace("_", "/")
                     try:
-                        ticker = self.exchange.fetch_ticker(contract)
+                        ticker = self.exchange.fetch_ticker(contract_display)
                         current_price = float(ticker.get("last") or 0)
                     except Exception:
-                        pass
-                    
+                        current_price = entry_price
+
                     notional = size * current_price
                     if notional < 2.0:
                         continue  # dust
-                    
-                    pnl_pct = (unrealised_pnl / (size * entry_price) * 100) if entry_price else 0.0
-                    
+
+                    # Calculate PnL % based on position value
+                    position_value = size * entry_price
+                    pnl_pct = (unrealised_pnl / position_value * 100) if position_value else 0.0
+
                     found.append({
-                        "symbol": contract,
-                        "side": "BUY" if pos.get('size', 0) > 0 else "SELL",
+                        "symbol": contract_display,
+                        "side": "BUY" if size > 0 else "SELL",
                         "qty": size,
                         "entry": entry_price,
                         "current": current_price,
@@ -688,7 +691,7 @@ class BotTab:
                         "sl_price": None,
                         "tp_price": None,
                     })
-                    self._emit_log(f"[SYNC] Futures: {contract} size={size} entry=${entry_price:.4f} PnL=${unrealised_pnl:.2f}")
+                    self._emit_log(f"[SYNC] Futures: {contract_display} size={size} entry=${entry_price:.4f} PnL=${unrealised_pnl:.2f} ({pnl_pct:.2f}%)")
             except Exception as e:
                 self._emit_log(f"[SYNC] Futures fetch failed: {e}")
             
