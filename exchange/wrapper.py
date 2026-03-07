@@ -83,11 +83,11 @@ class ExchangeWrapper:
             self.is_testnet = testnet
             self.product_type = product_type
 
-            # Configure exchange type
-            options = {"defaultType": product_type}
-            if product_type != "spot":
-                options["unifiedAccount"] = True
-                options["adjustForTimezone"] = True
+            # Configure exchange type - ALWAYS enable unified account for futures access
+            options = {
+                "defaultType": product_type,
+                "unifiedAccount": True,  # CRITICAL: Enable unified account
+            }
 
             # Build config
             config = {
@@ -687,29 +687,13 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         
-        logger.info("[DEBUG] fetch_positions: Starting futures position fetch...")
-        
-        # Method 1: Try CCXT with unified account settings
+        # Use CCXT with proper params for Gate.io futures
         try:
-            original_type = self.exchange.options.get("defaultType", "spot")
-            logger.info(f"[DEBUG] Original type={original_type}, switching to 'future'")
-            
-            # Set unified account mode for futures
-            self.exchange.options["defaultType"] = "future"
-            self.exchange.options["unifiedAccount"] = True
-            
-            logger.info("[DEBUG] Calling exchange.fetch_positions() with unified account...")
+            # Gate.io requires settle parameter for futures
             positions = self.exchange.fetch_positions(params={"settle": "usdt"})
-            logger.info(f"[DEBUG] Raw result: type={type(positions)}, length={len(positions) if positions else 0}")
-            
-            # Restore original type
-            self.exchange.options["defaultType"] = original_type
-            self.exchange.options["unifiedAccount"] = False
-            logger.info(f"[DEBUG] Restored original type={original_type}")
             
             result = []
             for p in (positions or []):
-                logger.info(f"[DEBUG] Position: {p}")
                 result.append({
                     "contract":       p.get("symbol", "").replace("/", "_"),
                     "size":           float(p.get("contracts") or 0),
@@ -719,45 +703,14 @@ class ExchangeWrapper:
                 })
             
             if result:
-                logger.info(f"Fetched {len(result)} futures positions via CCXT unified")
-                return result
+                logger.info(f"Fetched {len(result)} futures positions via CCXT")
             else:
-                logger.warning("[DEBUG] CCXT unified returned 0 positions")
-                
-        except Exception as e:
-            logger.error(f"CCXT unified fetch failed: {e}")
-        
-        # Method 2: Try direct Gate.io API via CCXT private request
-        try:
-            logger.info("[DEBUG] Trying direct Gate.io API call...")
-            response = self.exchange.futuresPrivateGetPositions({"settle": "usdt"})
-            logger.info(f"[DEBUG] Direct API response: {response}")
+                logger.info("No futures positions found")
+            return result
             
-            result = []
-            for p in (response or []):
-                contract = p.get("contract", "").replace("_", "/")
-                size = float(p.get("size") or 0)
-                if size == 0:
-                    continue
-                result.append({
-                    "contract":       contract,
-                    "size":           size,
-                    "entry_price":    str(p.get("entry_price") or "0"),
-                    "unrealised_pnl": str(p.get("unrealised_pnl") or "0"),
-                    "leverage":       str(p.get("leverage") or "1"),
-                })
-            
-            if result:
-                logger.info(f"Fetched {len(result)} futures positions via direct API")
-                return result
-                
         except Exception as e:
-            logger.error(f"Direct API fetch failed: {e}")
-            import traceback
-            logger.error(f"Traceback: {traceback.format_exc()}")
-        
-        logger.warning("[DEBUG] All methods failed - no positions found")
-        return []
+            logger.error(f"fetch_positions failed: {e}")
+            return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
         """
