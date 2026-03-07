@@ -188,6 +188,10 @@ class ExchangeWrapper:
                 except Exception as e:
                     logger.warning(f"gate-api init failed: {e}")
                     self._futures_api = None
+            
+            # If gate-api failed, we'll use CCXT for futures operations
+            if not self._futures_api:
+                logger.info("Futures operations will use CCXT fallback")
 
             # Initialize MCP after successful CCXT connection
             if self.use_mcp and not self._mcp_initialized:
@@ -683,24 +687,7 @@ class ExchangeWrapper:
         if not self.is_connected:
             return []
         
-        # Try gate-api SDK first
-        if self._futures_api:
-            try:
-                raw = self._futures_api.list_positions(settle="usdt", holding=True)
-                result = []
-                for p in (raw or []):
-                    result.append({
-                        "contract":       p.contract,
-                        "size":           float(p.size or 0),
-                        "entry_price":    str(p.entry_price or "0"),
-                        "unrealised_pnl": str(p.unrealised_pnl or "0"),
-                        "leverage":       str(p.leverage or "1"),
-                    })
-                logger.info(f"Fetched {len(result)} futures positions via gate-api")
-                return result
-            except Exception as e:
-                logger.warning(f"gate-api fetch_positions failed: {e}")
-        
+        # Skip gate-api (has timestamp header issues) - use CCXT directly
         # Fallback: Use CCXT with futures context
         try:
             # Temporarily set exchange to futures mode
