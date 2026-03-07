@@ -792,8 +792,7 @@ class ExchangeWrapper:
         except Exception as e:
             logger.debug(f"Direct HTTP method failed: {e}")
         
-        # All methods failed
-        logger.info("No futures positions found (all methods returned empty)")
+        # All methods failed - return empty (don't spam logs)
         return []
     
     def verify_spot_position(self, symbol: str, expected_qty: float, expected_entry: float) -> dict:
@@ -868,11 +867,13 @@ class ExchangeWrapper:
             else:
                 trades = self.fetch_my_trades(symbol, limit=100)
             
-            # DEBUG: Log raw API response
-            logger.info(f"[DEBUG] {symbol} - Raw trades from API: {len(trades) if trades else 0} trades")
-            
+            # DEBUG: Log raw API response (spot only)
+            if self.product_type == "spot":
+                logger.info(f"[DEBUG] {symbol} - Raw trades from API: {len(trades) if trades else 0} trades")
+
             if not trades:
-                logger.warning(f"[DEBUG] {symbol} - No trade history returned from API")
+                if self.product_type == "spot":
+                    logger.warning(f"[DEBUG] {symbol} - No trade history returned from API")
                 return {"error": "No trade history found"}
             
             # Calculate cost basis using FIFO method
@@ -1013,7 +1014,9 @@ class ExchangeWrapper:
                 return trades
             return []
         except Exception as e:
-            logger.error(f"fetch_my_trades: {e}")
+            # Suppress errors for futures - unified accounts don't support this endpoint yet
+            if "futures_private_apiV4" not in str(e):
+                logger.error(f"fetch_my_trades: {e}")
             return []
 
     # ---- Leverage Management (Futures) -------------------------------
