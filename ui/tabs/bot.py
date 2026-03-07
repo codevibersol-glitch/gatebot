@@ -621,33 +621,47 @@ class BotTab:
                 tick += 1
                 if tick % 5 == 1:
                     try:
+                        # Use direct HTTP API for unified accounts (more reliable)
+                        import requests
+                        import time
+                        import hashlib
+                        import hmac
+                        
                         parts = symbol.split("/", 1)
-                        gate_contract = (
-                            f"{parts[0]}_{parts[1].split(':')[0]}"
-                            if "/" in symbol else symbol
-                        )
-                        for p in (self.exchange.fetch_positions() or []):
-                            if p.get("contract") == gate_contract:
-                                size = float(p.get("size") or 0)
-                                if size == 0:
-                                    break
+                        gate_contract = f"{parts[0]}_{parts[1].split(':')[0]}" if "/" in symbol else symbol.replace("/", "_")
+                        
+                        url = f"https://api.gateio.ws/api/v4/futures/usdt/positions/{gate_contract}"
+                        timestamp = str(int(time.time()))
+                        message = f"GET\n{url}\n\n{timestamp}"
+                        signature = hmac.new(
+                            self.exchange._api_secret.encode('utf-8'),
+                            message.encode('utf-8'),
+                            hashlib.sha512
+                        ).hexdigest()
+                        
+                        headers = {
+                            "KEY": self.exchange._api_key,
+                            "Timestamp": timestamp,
+                            "SIGN": signature
+                        }
+                        
+                        response = requests.get(url, headers=headers, timeout=5)
+                        
+                        if response.status_code == 200:
+                            p = response.json()
+                            size = float(p.get("size") or 0)
+                            if size != 0:
                                 ep   = float(p.get("entry_price") or 0)
                                 upnl = float(p.get("unrealised_pnl") or 0)
-                                try:
-                                    cs = float(
-                                        self.exchange.get_market_info(symbol)
-                                        .get("contract_size") or 1.0
-                                    )
-                                except Exception:
-                                    cs = 1.0
-                                n = abs(size) * cs * (ep or price)
+                                n    = abs(size) * (ep or price)
                                 updated["entry"]    = ep
                                 updated["qty"]      = abs(size)
                                 updated["notional"] = n
-                                updated["pnl_usd"]  = upnl
+                                updated["pnl_usd"]  = upnl  # Use Gate.io's REAL PnL
                                 updated["pnl_pct"]  = (upnl / n * 100) if n else 0.0
-                                break
-                    except Exception:
+                                logger.debug(f"[PosMon] {symbol}: Gate.io PnL=${upnl:.4f}")
+                    except Exception as e:
+                        logger.debug(f"[PosMon] {symbol}: Direct API failed: {e}")
                         pass
 
                 # Update thread status
