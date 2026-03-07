@@ -365,6 +365,11 @@ class BotTab:
         w["side_lbl"] = tk.Label(side_row, text="", fg=GREEN_DIM, bg=BG_PANEL,
                                  font=(MONO, 9, "bold"))
         w["side_lbl"].pack(side="left")
+        
+        # Thread status indicator (small dot + last update time)
+        w["thread_status_lbl"] = tk.Label(side_row, text="", fg=GREEN_DIM, bg=BG_PANEL,
+                                          font=(MONO, 7))
+        w["thread_status_lbl"].pack(side="right")
 
         # ── Live price + delta ────────────────────────────────────────────
         price_row = tk.Frame(parent, bg=BG_PANEL)
@@ -904,11 +909,14 @@ class BotTab:
             evt = self._pos_monitors.pop(symbol, None)
             if evt:
                 evt.set()
+            # Clear thread status
+            self._pos_thread_status.pop(symbol, None)
         self._slot_symbols[idx] = None
         self._slot_data[idx] = {}
         w = self._card_frames[idx]
         w["pair_lbl"].config(text="——  EMPTY  ——", fg=GREEN_DIM)
         w["side_lbl"].config(text="", fg=GREEN_DIM)
+        w["thread_status_lbl"].config(text="", fg=GREEN_DIM)
         w["current_lbl"].config(text="——", fg=CYAN_HI)
         w["delta_lbl"].config(text="", fg=GREEN_DIM)
         w["pnl_lbl"].config(text="—", fg=GREEN_DIM)
@@ -948,6 +956,29 @@ class BotTab:
         # Side + leverage
         lev_str = f"  ×{leverage}" if leverage and int(leverage) > 1 else ""
         w["side_lbl"].config(text=f"{side_arrow} {side}{lev_str}", fg=side_color)
+        
+        # Thread status indicator
+        thread_status = self._pos_thread_status.get(symbol, {})
+        last_update = thread_status.get("last_update", 0)
+        seconds_ago = int(time.time() - last_update) if last_update else 99
+        status = thread_status.get("status", "unknown")
+        updates = thread_status.get("updates_count", 0)
+        
+        # Color code: green=active (<3s), yellow=stale (3-10s), red=dead (>10s)
+        if seconds_ago <= 3:
+            status_color = GREEN_HI
+            status_icon = "●"  # Active
+        elif seconds_ago <= 10:
+            status_color = YELLOW_HI
+            status_icon = "◐"  # Stale
+        else:
+            status_color = RED_HI
+            status_icon = "○"  # Dead
+        
+        w["thread_status_lbl"].config(
+            text=f"{status_icon} {seconds_ago}s | {updates} upd",
+            fg=status_color
+        )
 
         # Live price
         w["current_lbl"].config(text=fp(current), fg=CYAN_HI)
