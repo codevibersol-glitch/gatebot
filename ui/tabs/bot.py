@@ -593,7 +593,8 @@ class BotTab:
             except Exception as e:
                 logger.debug(f"Price updater: {e}")
 
-            self._price_stop.wait(timeout=2.0)
+            # Update every 1 second for faster price updates
+            self._price_stop.wait(timeout=1.0)
 
     def stop_bot(self) -> None:
         self._is_running = False
