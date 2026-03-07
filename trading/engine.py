@@ -745,20 +745,30 @@ class BotEngine:
                 return
 
             # ── Dust gate: drop unsellable positions immediately ──────────
-            if current_price and pos.qty * current_price < 2.0:
-                self._emit_log(
-                    f"[DUST] {symbol}: ${pos.qty * current_price:.4f} (qty={pos.qty}) "
-                    f"is below $2 — discarding slot"
-                )
-                del self._positions[symbol]
-                try:
-                    self.gui_queue.put_nowait({
-                        "type": "position_update",
-                        "data": {"symbol": symbol, "closed": True},
-                    })
-                except Exception:
-                    pass
-                return
+            # For futures: use notional (already calculated with leverage)
+            # For spot: qty * price is correct
+            if current_price:
+                if hasattr(pos, 'notional') and pos.notional > 0:
+                    # Futures or spot with notional set - use notional value
+                    position_value = pos.notional
+                else:
+                    # Fallback: calculate from qty (spot only)
+                    position_value = pos.qty * current_price
+                    
+                if position_value < 2.0:
+                    self._emit_log(
+                        f"[DUST] {symbol}: ${position_value:.4f} (qty={pos.qty}, notional=${pos.notional if hasattr(pos, 'notional') else 'N/A'}) "
+                        f"is below $2 — discarding slot"
+                    )
+                    del self._positions[symbol]
+                    try:
+                        self.gui_queue.put_nowait({
+                            "type": "position_update",
+                            "data": {"symbol": symbol, "closed": True},
+                        })
+                    except Exception:
+                        pass
+                    return
             # ─────────────────────────────────────────────────────────────
 
             self._emit_log(
