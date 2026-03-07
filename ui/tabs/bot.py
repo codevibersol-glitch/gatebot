@@ -211,6 +211,13 @@ class BotTab:
             font=("Courier", 9), relief="flat",
         ).pack(side="left", padx=(14, 0))
 
+        # Note label
+        tk.Label(
+            cfg_frame, 
+            text="ℹ Product type can be switched anytime — affects new positions only",
+            fg=GREEN_DIM, bg=BG, font=FONT_SMALL
+        ).pack(pady=(4, 0))
+
     # ── [B] Scan results treeview ─────────────────────────────────────────
 
     def _build_scan_results(self, parent: tk.Frame) -> None:

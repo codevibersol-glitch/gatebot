@@ -76,15 +76,11 @@ class AuthTab:
                 command=self._on_mode_change,
             ).pack(side="left", padx=6)
 
-        # Product type
-        prod_row = tk.Frame(col, bg=BG)
-        prod_row.pack(pady=4)
-        tk.Label(prod_row, text="PRODUCT:", fg=GREEN_MID, bg=BG, font=FONT_SMALL, width=14, anchor="e").pack(side="left")
-        self._product_var = tk.StringVar(value="spot")
-        ttk.Combobox(
-            prod_row, textvariable=self._product_var,
-            values=PRODUCT_TYPES, state="readonly", width=18
-        ).pack(side="left", padx=6)
+        # Note: Product type can be changed in BOT tab after connection
+        tk.Label(
+            col, text="ℹ PRODUCT TYPE: Auto-detected per position (spot/futures)",
+            fg=GREEN_DIM, bg=BG, font=FONT_SMALL
+        ).pack(pady=(8, 0))
 
         # API Key
         key_row = tk.Frame(col, bg=BG)
@@ -197,7 +193,8 @@ class AuthTab:
         api_key = self._key_var.get().strip()
         api_secret = self._secret_var.get().strip()
         testnet = self._mode_var.get() == "testnet"
-        product_type = self._product_var.get()
+        # Default to spot for connection, but user can trade both spot and futures
+        product_type = "spot"
 
         if not api_key or not api_secret:
             self._status_lbl.config(text="✗ API key and secret required", fg=RED_HI)
@@ -224,7 +221,7 @@ class AuthTab:
 
     def _do_connect(self, api_key: str, api_secret: str, testnet: bool, product_type: str) -> None:
         ok, msg = self.exchange.connect(api_key, api_secret, testnet, product_type)
-        mode_str = f"{'testnet' if testnet else 'LIVE'} / {product_type}"
+        mode_str = f"{'testnet' if testnet else 'LIVE'}"
         pairs = len(self.exchange.get_markets())
         self.gui_queue.put_nowait({
             "type": "auth_result",
@@ -247,7 +244,6 @@ class AuthTab:
                 self._secret_var.set(creds.get("api_secret", ""))
                 self._mode_var.set(creds.get("mode", "testnet"))
                 self._on_mode_change()
-                self._product_var.set(creds.get("product_type", "spot"))
                 self._status_lbl.config(text="✓ Credentials loaded — press CONNECT", fg=GREEN_HI)
             else:
                 self._status_lbl.config(text="✗ Wrong password or no saved credentials", fg=RED_HI)
