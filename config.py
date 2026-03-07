@@ -182,6 +182,7 @@ AUTO_DEFAULT_TRAILING_PCT = 1.5
 # Scanner limits
 SCANNER_MAX_PAIRS       = 200       # cap on pairs fetched before volume filter
 SCANNER_PRESCAN_LIMIT   = 30        # top N pairs by activity to run strategies on
+SCANNER_MAX_PICKS       = 3         # max simultaneous positions (matches engine limit)
 SCANNER_OHLCV_LIMIT     = 200       # candles per pair for strategy computation
 
 # Futures defaults
