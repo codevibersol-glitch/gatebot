@@ -55,7 +55,7 @@ class ExchangeWrapper:
         self.exchange: Optional[object] = None
         self.is_connected: bool = False
         self.is_testnet: bool = False
-        self.product_type: str = "spot"  # 'spot', 'futures_usdt', 'futures_dlt'
+        self.product_type: str = "unified"  # UNIFIED ACCOUNT - supports both spot and futures
         self._api_key: str = ""
         self._api_secret: str = ""
         self._lock = threading.Lock()
@@ -74,7 +74,7 @@ class ExchangeWrapper:
 
     # ---- Connection --------------------------------------------------
 
-    def connect(self, api_key: str, api_secret: str, testnet: bool, product_type: str = "spot") -> tuple:
+    def connect(self, api_key: str, api_secret: str, testnet: bool, product_type: str = "unified") -> tuple:
         if not CCXT_AVAILABLE:
             return False, "ccxt not installed. Run: pip install ccxt"
         try:

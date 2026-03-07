@@ -16,7 +16,7 @@ WATCHLIST_REFRESH   = 5    # seconds between watchlist ticker updates
 TIMEFRAMES = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"]
 
 # ── Trading Products ────────────────────────────────────────────────────
-PRODUCT_TYPES = ["spot", "futures_usdt", "futures_dlt"]  # spot, USDT futures, delivery futures
+PRODUCT_TYPES = ["unified", "spot", "futures_usdt", "futures_dlt"]  # unified (recommended), spot, USDT futures, delivery futures
 
 DEFAULT_PAIRS = [
     # Regular Spot
@@ -145,25 +145,40 @@ FONT_BOLD   = ("Consolas", 10, "bold")
 FONT_TITLE  = ("Consolas", 14, "bold")
 
 # ── Auto Scanner ──────────────────────────────────────────────────────────────
-SCANNER_STRATEGIES   = ["Supertrend", "EMA Ribbon", "MACD", "RSI Oscillator", "Hull MA"]
-SCANNER_TIMEFRAME    = "5m"
-SCANNER_MIN_VOLUME_USD  = 50_000    # 24h USD volume floor to consider a pair
-SCANNER_MIN_VOTES       = 2         # min strategies that must agree (BUY only)
-SCANNER_MIN_CONFIDENCE  = 0.55      # avg confidence of agreeing strategies
-SCANNER_MAX_PICKS       = 3         # max simultaneous positions
+SCANNER_STRATEGIES   = [
+    # Trend-following (best in trending crypto markets)
+    "Supertrend", "EMA Ribbon", "Hull MA",
+    # Momentum / oscillator
+    "MACD", "RSI Oscillator", "STC (Schaff)",
+    # Volatility / breakout
+    "Keltner Channel", "Bollinger Bands",
+]
+SCANNER_TIMEFRAME        = "5m"
+SCANNER_CONFIRM_TIMEFRAME = ""      # higher-TF trend filter; set "1h" to enable
+SCANNER_MIN_VOLUME_USD   = 50_000   # 24h USD volume floor
+SCANNER_MIN_VOTES        = 2        # min strategies that must agree
+SCANNER_MIN_CONFIDENCE   = 0.52     # min avg confidence of agreeing strategies
+SCANNER_MAX_PICKS        = 5        # top N pairs to pre-select (engine enforces 3 open max)
 SCANNER_COOLDOWN_SECONDS = 300      # 5-min cooldown per symbol after close
-SCANNER_MAX_PAIRS       = 200       # cap on pairs fetched before volume filter
-SCANNER_PRESCAN_LIMIT   = 30        # top N pairs by activity to run strategies on
-SCANNER_OHLCV_LIMIT     = 200       # candles per pair for strategy computation
+SCANNER_MAX_PAIRS        = 200      # cap on pairs fetched before volume filter
+SCANNER_PRESCAN_LIMIT    = 40       # top N pairs by activity to run strategies on
+SCANNER_OHLCV_LIMIT      = 200      # candles per pair for strategy computation
+SCANNER_ADX_MIN          = 0.0      # ADX hard filter (0 = disabled; used only for scoring)
+SCANNER_VOL_SURGE_MIN    = 1.0      # volume surge hard filter (1.0 = disabled)
 
-# Composite score weights
-SCANNER_W_CONSENSUS  = 0.40
-SCANNER_W_CONFIDENCE = 0.35
-SCANNER_W_MOMENTUM   = 0.15
-SCANNER_W_VOLUME     = 0.10
+# Composite score weights  (must sum to 1.0)
+SCANNER_W_CONSENSUS  = 0.35
+SCANNER_W_CONFIDENCE = 0.30
+SCANNER_W_ADX        = 0.15     # NEW: trend strength bonus
+SCANNER_W_MOMENTUM   = 0.12
+SCANNER_W_VOLUME     = 0.08
 
 # Auto-bot defaults
 AUTO_DEFAULT_AMOUNT_USD   = 5.0
 AUTO_DEFAULT_SL_PCT       = 2.0
 AUTO_DEFAULT_TP_PCT       = 1.5
 AUTO_DEFAULT_TRAILING_PCT = 1.5
+
+# Futures defaults
+AUTO_DEFAULT_LEVERAGE     = 5
+AUTO_DEFAULT_MARGIN_MODE  = "isolated"

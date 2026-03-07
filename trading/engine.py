@@ -92,7 +92,7 @@ class BotConfig:
     interval: int = 60  # seconds between evaluations
     max_trades: int = 2  # max concurrent positions (conservative for small accounts)
     min_confidence: float = 0.6  # minimum signal confidence to trade
-    product_type: str = "spot"
+    product_type: str = "unified"  # UNIFIED ACCOUNT
     
     # Advanced
     scale_in: bool = False  # Add to position on dips

@@ -3,9 +3,9 @@
 from gatebot.config import GREEN, RED
 
 
-def fmt_price(price, decimals: int = 4) -> str:
+def fmt_price(price, decimals: int = 8) -> str:
     try:
-        return f"{float(price):,.{decimals}f}"
+        return f"{float(price):.{decimals}f}"
     except (TypeError, ValueError):
         return str(price)
 
@@ -14,12 +14,12 @@ def fmt_pct(pct, sign: bool = True) -> str:
     try:
         v = float(pct)
         prefix = "+" if sign and v >= 0 else ""
-        return f"{prefix}{v:.2f}%"
+        return f"{prefix}{v:.8f}%"
     except (TypeError, ValueError):
         return str(pct)
 
 
-def fmt_qty(qty, decimals: int = 6) -> str:
+def fmt_qty(qty, decimals: int = 8) -> str:
     try:
         return f"{float(qty):.{decimals}f}"
     except (TypeError, ValueError):
@@ -28,7 +28,7 @@ def fmt_qty(qty, decimals: int = 6) -> str:
 
 def fmt_usd(amount) -> str:
     try:
-        return f"${float(amount):,.2f}"
+        return f"${float(amount):.8f}"
     except (TypeError, ValueError):
         return str(amount)
 

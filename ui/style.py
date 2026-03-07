@@ -1,220 +1,246 @@
 """
 gatebot/ui/style.py
-Retro phosphor-green CRT terminal theme.
+Modern dark terminal theme — deep navy-black backgrounds, cyan data accents,
+phosphor-green brand color. Fast and clean; no heavyweight effects.
 """
+import platform
 import tkinter as tk
 from tkinter import ttk
 
+# ── Font selection ──────────────────────────────────────────────────────────────
+# Pick the best crisp monospace font for the platform — no Tk() required.
+_sys = platform.system()
+if _sys == "Darwin":
+    _MONO = "Menlo"          # macOS system terminal font
+elif _sys == "Windows":
+    _MONO = "Consolas"       # Windows — clean and readable
+else:
+    _MONO = "Courier"        # Linux / fallback
+
 # ── Palette ────────────────────────────────────────────────────────────────────
-BG          = "#0d0d0d"    # near-black background
-BG_PANEL    = "#0a0f0a"    # slightly green-tinted panel bg
-BG_INPUT    = "#040804"    # input field background
+# Three-level background hierarchy — each level is visually distinct.
+BG          = "#0c0e18"    # main background  (deep space blue-black)
+BG_PANEL    = "#111827"    # panel / card surfaces
+BG_INPUT    = "#080b14"    # input fields (darkest)
 
-GREEN_HI    = "#00ff41"    # bright green — primary text / highlights
-GREEN_MID   = "#00cc33"    # medium green — secondary text
-GREEN_DIM   = "#005500"    # dim green — borders / inactive elements
-GREEN_SEL   = "#003300"    # selection background
+# Brand green — primary interactive color
+GREEN_HI    = "#00ff88"    # bright teal-green  — headlines / active state
+GREEN_MID   = "#00cc66"    # medium green       — secondary text / icons
+GREEN_DIM   = "#0d4a2f"    # dark green         — borders / inactive elements
+GREEN_SEL   = "#041910"    # deep green         — selection / hover background
 
-RED_HI      = "#ff3333"    # red — sell / loss
-YELLOW_HI   = "#ffcc00"    # amber — warnings / neutral
-WHITE_DIM   = "#aaffaa"    # faint green-white — data values
-CURSOR      = "#00ff41"    # cursor / caret color
+# Data cyan — prices, numbers, live values  (separate from brand green)
+CYAN_HI     = "#00d4ff"    # bright cyan        — current price / key data
+CYAN_DIM    = "#0a3a4a"    # dark cyan          — cyan borders
+
+# Semantic colors
+RED_HI      = "#ff4b4b"    # loss / sell / error
+YELLOW_HI   = "#ffaa00"    # warning / scanning / neutral
+WHITE_DIM   = "#8b9eb7"    # secondary labels   (slate blue-gray)
+
+CURSOR      = "#00ff88"    # cursor / caret
 
 # ── Fonts ──────────────────────────────────────────────────────────────────────
-FONT_BODY   = ("Courier", 10)
-FONT_SMALL  = ("Courier", 9)
-FONT_LARGE  = ("Courier", 13, "bold")
-FONT_TITLE  = ("Courier", 16, "bold")
-FONT_MONO   = ("Courier", 10)
+FONT_BODY   = (_MONO, 10)
+FONT_SMALL  = (_MONO, 9)
+FONT_LARGE  = (_MONO, 13, "bold")
+FONT_TITLE  = (_MONO, 16, "bold")
+FONT_MONO   = (_MONO, 10)
 
-# ── Chart colors (used by market tab) ─────────────────────────────────────────
-CHART_BG    = "#040804"
-CHART_GRID  = "#0d1a0d"
-CANDLE_BULL = "#00ff41"
-CANDLE_BEAR = "#ff3333"
-CHART_LINE  = "#00cc33"
-CHART_TEXT  = "#00ff41"
+# ── Chart colors (market tab — untouched) ─────────────────────────────────────
+CHART_BG    = "#080b14"
+CHART_GRID  = "#111827"
+CANDLE_BULL = "#00ff88"
+CANDLE_BEAR = "#ff4b4b"
+CHART_LINE  = "#00cc66"
+CHART_TEXT  = "#00ff88"
+
+# ── Matrix rain trail (used by app.py header animation) ───────────────────────
+MATRIX_TRAIL = [
+    "#00ff88",   # head — brightest
+    "#00cc66",
+    "#008844",
+    "#005530",
+    "#002e1a",
+    "#00160c",   # tail — nearly invisible
+]
 
 
 def apply_style(root: tk.Tk) -> None:
-    """Apply retro CRT terminal theme to all ttk widgets."""
+    """Apply modern dark terminal theme to all ttk widgets."""
     root.configure(bg=BG)
-    root.option_add("*background", BG)
-    root.option_add("*foreground", GREEN_HI)
-    root.option_add("*font", FONT_BODY)
+    root.option_add("*background",          BG)
+    root.option_add("*foreground",          GREEN_HI)
+    root.option_add("*font",                FONT_BODY)
     root.option_add("*highlightBackground", BG)
-    root.option_add("*highlightColor", GREEN_DIM)
-    root.option_add("*insertBackground", CURSOR)
-    root.option_add("*selectBackground", GREEN_SEL)
-    root.option_add("*selectForeground", GREEN_HI)
+    root.option_add("*highlightColor",      GREEN_DIM)
+    root.option_add("*insertBackground",    CURSOR)
+    root.option_add("*selectBackground",    GREEN_SEL)
+    root.option_add("*selectForeground",    GREEN_HI)
 
     style = ttk.Style(root)
     style.theme_use("clam")
 
     # ── Base ──────────────────────────────────────────────────────────────────
     style.configure(".",
-        background=BG,
-        foreground=GREEN_HI,
-        font=FONT_BODY,
-        fieldbackground=BG_INPUT,
-        bordercolor=GREEN_DIM,
-        focuscolor=GREEN_HI,
-        selectbackground=GREEN_SEL,
-        selectforeground=GREEN_HI,
-        troughcolor=BG,
-        lightcolor=BG,
-        darkcolor=BG,
-        relief="flat",
+        background    = BG,
+        foreground    = GREEN_HI,
+        font          = FONT_BODY,
+        fieldbackground = BG_INPUT,
+        bordercolor   = GREEN_DIM,
+        focuscolor    = GREEN_HI,
+        selectbackground = GREEN_SEL,
+        selectforeground = GREEN_HI,
+        troughcolor   = BG,
+        lightcolor    = BG_PANEL,
+        darkcolor     = BG,
+        relief        = "flat",
     )
 
     # ── TFrame ────────────────────────────────────────────────────────────────
-    style.configure("TFrame", background=BG)
+    style.configure("TFrame",       background=BG)
     style.configure("Panel.TFrame", background=BG_PANEL, relief="flat")
 
     # ── TLabel ────────────────────────────────────────────────────────────────
-    style.configure("TLabel", background=BG, foreground=GREEN_HI, font=FONT_BODY)
-    style.configure("Title.TLabel", background=BG, foreground=GREEN_HI, font=FONT_TITLE)
-    style.configure("Large.TLabel", background=BG, foreground=GREEN_HI, font=FONT_LARGE)
-    style.configure("Dim.TLabel", background=BG, foreground=GREEN_MID, font=FONT_SMALL)
-    style.configure("Red.TLabel", background=BG, foreground=RED_HI, font=FONT_BODY)
+    style.configure("TLabel",        background=BG, foreground=GREEN_HI,  font=FONT_BODY)
+    style.configure("Title.TLabel",  background=BG, foreground=GREEN_HI,  font=FONT_TITLE)
+    style.configure("Large.TLabel",  background=BG, foreground=GREEN_HI,  font=FONT_LARGE)
+    style.configure("Dim.TLabel",    background=BG, foreground=GREEN_MID, font=FONT_SMALL)
+    style.configure("Red.TLabel",    background=BG, foreground=RED_HI,    font=FONT_BODY)
     style.configure("Yellow.TLabel", background=BG, foreground=YELLOW_HI, font=FONT_BODY)
-    style.configure("Value.TLabel", background=BG, foreground=WHITE_DIM, font=FONT_BODY)
+    style.configure("Value.TLabel",  background=BG, foreground=CYAN_HI,   font=FONT_BODY)
+    style.configure("Cyan.TLabel",   background=BG, foreground=CYAN_HI,   font=FONT_BODY)
 
     # ── TButton ───────────────────────────────────────────────────────────────
     style.configure("TButton",
-        background=BG_PANEL,
-        foreground=GREEN_HI,
-        font=FONT_BODY,
-        bordercolor=GREEN_DIM,
-        relief="flat",
-        padding=(8, 4),
+        background  = BG_PANEL,
+        foreground  = GREEN_HI,
+        font        = FONT_BODY,
+        bordercolor = GREEN_DIM,
+        relief      = "flat",
+        padding     = (10, 5),
     )
     style.map("TButton",
-        background=[("active", GREEN_DIM), ("pressed", GREEN_SEL)],
-        foreground=[("active", GREEN_HI), ("disabled", GREEN_DIM)],
-        relief=[("pressed", "sunken")],
+        background=[("active", GREEN_SEL),  ("pressed", "#020e08")],
+        foreground=[("active", GREEN_HI),   ("disabled", GREEN_DIM)],
+        relief    =[("pressed", "sunken")],
+        bordercolor=[("active", GREEN_MID)],
     )
 
     style.configure("Green.TButton",
-        background=GREEN_SEL,
-        foreground=GREEN_HI,
-        font=("Courier", 10, "bold"),
-        bordercolor=GREEN_MID,
-        padding=(10, 5),
+        background  = "#051a0d",
+        foreground  = GREEN_HI,
+        font        = (_MONO, 10, "bold"),
+        bordercolor = GREEN_MID,
+        padding     = (12, 6),
     )
     style.map("Green.TButton",
-        background=[("active", GREEN_DIM), ("pressed", "#002200")],
+        background=[("active", GREEN_DIM), ("pressed", "#020e08")],
         foreground=[("active", GREEN_HI)],
+        bordercolor=[("active", GREEN_HI)],
     )
 
     style.configure("Red.TButton",
-        background="#1a0000",
-        foreground=RED_HI,
-        font=("Courier", 10, "bold"),
-        bordercolor="#550000",
-        padding=(10, 5),
+        background  = "#1a0808",
+        foreground  = RED_HI,
+        font        = (_MONO, 10, "bold"),
+        bordercolor = "#5a1010",
+        padding     = (12, 6),
     )
     style.map("Red.TButton",
-        background=[("active", "#330000"), ("pressed", "#110000")],
+        background=[("active", "#2a0a0a"), ("pressed", "#110505")],
         foreground=[("active", RED_HI)],
+        bordercolor=[("active", RED_HI)],
     )
 
     # ── TEntry ────────────────────────────────────────────────────────────────
     style.configure("TEntry",
-        fieldbackground=BG_INPUT,
-        foreground=GREEN_HI,
-        insertcolor=CURSOR,
-        selectbackground=GREEN_SEL,
-        selectforeground=GREEN_HI,
-        bordercolor=GREEN_DIM,
-        font=FONT_MONO,
-        relief="flat",
+        fieldbackground = BG_INPUT,
+        foreground      = CYAN_HI,
+        insertcolor     = CURSOR,
+        selectbackground = GREEN_SEL,
+        selectforeground = GREEN_HI,
+        bordercolor     = GREEN_DIM,
+        font            = FONT_MONO,
+        relief          = "flat",
+        padding         = (6, 4),
     )
     style.map("TEntry",
-        bordercolor=[("focus", GREEN_MID)],
-        fieldbackground=[("focus", "#050e05")],
+        bordercolor    =[("focus", GREEN_MID)],
+        fieldbackground=[("focus", "#0a0f1e")],
     )
 
     # ── TCombobox ─────────────────────────────────────────────────────────────
     style.configure("TCombobox",
-        fieldbackground=BG_INPUT,
-        background=BG_PANEL,
-        foreground=GREEN_HI,
-        selectbackground=GREEN_SEL,
-        selectforeground=GREEN_HI,
-        arrowcolor=GREEN_MID,
-        bordercolor=GREEN_DIM,
-        font=FONT_MONO,
+        fieldbackground = BG_INPUT,
+        background      = BG_PANEL,
+        foreground      = CYAN_HI,
+        selectbackground = GREEN_SEL,
+        selectforeground = GREEN_HI,
+        arrowcolor      = GREEN_MID,
+        bordercolor     = GREEN_DIM,
+        font            = FONT_MONO,
     )
     style.map("TCombobox",
         fieldbackground=[("readonly", BG_INPUT)],
-        foreground=[("readonly", GREEN_HI)],
-        bordercolor=[("focus", GREEN_MID)],
+        foreground     =[("readonly", CYAN_HI)],
+        bordercolor    =[("focus", GREEN_MID)],
     )
 
-    # ── TCheckbutton ──────────────────────────────────────────────────────────
-    style.configure("TCheckbutton",
-        background=BG,
-        foreground=GREEN_HI,
-        indicatorcolor=BG_INPUT,
-        font=FONT_BODY,
-    )
-    style.map("TCheckbutton",
-        indicatorcolor=[("selected", GREEN_HI), ("active", GREEN_DIM)],
-        background=[("active", BG)],
-    )
-
-    # ── TRadiobutton ──────────────────────────────────────────────────────────
-    style.configure("TRadiobutton",
-        background=BG,
-        foreground=GREEN_HI,
-        indicatorcolor=BG_INPUT,
-        font=FONT_BODY,
-    )
-    style.map("TRadiobutton",
-        indicatorcolor=[("selected", GREEN_HI), ("active", GREEN_DIM)],
-        background=[("active", BG)],
-    )
+    # ── TCheckbutton / TRadiobutton ───────────────────────────────────────────
+    for widget in ("TCheckbutton", "TRadiobutton"):
+        style.configure(widget,
+            background     = BG,
+            foreground     = GREEN_HI,
+            indicatorcolor = BG_INPUT,
+            font           = FONT_BODY,
+        )
+        style.map(widget,
+            indicatorcolor=[("selected", GREEN_HI), ("active", GREEN_DIM)],
+            background    =[("active", BG)],
+        )
 
     # ── TNotebook ─────────────────────────────────────────────────────────────
     style.configure("TNotebook",
-        background=BG,
-        bordercolor=GREEN_DIM,
-        tabmargins=[0, 0, 0, 0],
+        background  = BG,
+        bordercolor = GREEN_DIM,
+        tabmargins  = [0, 2, 0, 0],
     )
     style.configure("TNotebook.Tab",
-        background="#050f05",
-        foreground=GREEN_DIM,
-        font=("Courier", 11, "bold"),
-        padding=[16, 6],
-        bordercolor=GREEN_DIM,
+        background  = "#0a0c16",
+        foreground  = GREEN_DIM,
+        font        = (_MONO, 10, "bold"),
+        padding     = [20, 7],
+        bordercolor = GREEN_DIM,
     )
     style.map("TNotebook.Tab",
-        background=[("selected", "#001a00"), ("active", GREEN_SEL)],
-        foreground=[("selected", GREEN_HI), ("active", GREEN_MID)],
-        expand=[("selected", [1, 1, 1, 0])],
+        background  =[("selected", BG_PANEL), ("active", "#0f1520")],
+        foreground  =[("selected", GREEN_HI), ("active", GREEN_MID)],
+        expand      =[("selected", [2, 2, 2, 0])],
+        bordercolor =[("selected", GREEN_MID)],
     )
 
     # ── Treeview ──────────────────────────────────────────────────────────────
     style.configure("Treeview",
-        background=BG_PANEL,
-        foreground=GREEN_HI,
-        fieldbackground=BG_PANEL,
-        font=FONT_MONO,
-        rowheight=22,
-        bordercolor=GREEN_DIM,
-        relief="flat",
+        background      = BG_PANEL,
+        foreground      = GREEN_HI,
+        fieldbackground = BG_PANEL,
+        font            = FONT_MONO,
+        rowheight       = 24,
+        bordercolor     = GREEN_DIM,
+        relief          = "flat",
     )
     style.configure("Treeview.Heading",
-        background=BG,
-        foreground=GREEN_MID,
-        font=("Courier", 9, "bold"),
-        bordercolor=GREEN_DIM,
-        relief="flat",
+        background  = "#0a0c16",
+        foreground  = CYAN_HI,
+        font        = (_MONO, 9, "bold"),
+        bordercolor = GREEN_DIM,
+        relief      = "flat",
+        padding     = (8, 4),
     )
     style.map("Treeview",
-        background=[("selected", GREEN_SEL)],
-        foreground=[("selected", GREEN_HI)],
+        background=[("selected", "#0a2240")],
+        foreground=[("selected", CYAN_HI)],
     )
     style.map("Treeview.Heading",
         background=[("active", GREEN_SEL)],
@@ -223,26 +249,28 @@ def apply_style(root: tk.Tk) -> None:
 
     # ── TScrollbar ────────────────────────────────────────────────────────────
     style.configure("TScrollbar",
-        background=BG_PANEL,
-        troughcolor=BG,
-        arrowcolor=GREEN_DIM,
-        bordercolor=BG,
-        relief="flat",
+        background  = "#0f1520",
+        troughcolor = BG,
+        arrowcolor  = GREEN_DIM,
+        bordercolor = BG,
+        relief      = "flat",
+        arrowsize   = 10,
     )
     style.map("TScrollbar",
         background=[("active", GREEN_DIM)],
+        arrowcolor=[("active", GREEN_MID)],
     )
 
     # ── TLabelframe ───────────────────────────────────────────────────────────
     style.configure("TLabelframe",
-        background=BG,
-        bordercolor=GREEN_DIM,
-        relief="flat",
+        background  = BG,
+        bordercolor = GREEN_DIM,
+        relief      = "solid",
     )
     style.configure("TLabelframe.Label",
-        background=BG,
-        foreground=GREEN_MID,
-        font=("Courier", 9, "bold"),
+        background = BG,
+        foreground = GREEN_MID,
+        font       = (_MONO, 9, "bold"),
     )
 
     # ── TSeparator ────────────────────────────────────────────────────────────
@@ -250,8 +278,8 @@ def apply_style(root: tk.Tk) -> None:
 
     # ── TProgressbar ──────────────────────────────────────────────────────────
     style.configure("TProgressbar",
-        background=GREEN_MID,
-        troughcolor=BG_PANEL,
-        bordercolor=GREEN_DIM,
-        thickness=8,
+        background  = GREEN_MID,
+        troughcolor = BG_PANEL,
+        bordercolor = GREEN_DIM,
+        thickness   = 6,
     )

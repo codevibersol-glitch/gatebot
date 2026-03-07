@@ -79,10 +79,9 @@ python -m gatebot auth
 You'll be prompted for:
 1. **API Key** and **API Secret** (from Gate.io)
 2. **Trading Mode**: LIVE (real money) or TESTNET (paper trading)
-3. **Product Type**: SPOT or FUTURES (USDT)
-4. **Master Password**: Encrypts and secures your credentials
+3. **Master Password**: Encrypts and secures your credentials
 
-Credentials are stored encrypted in `~/.gatebot/credentials.json`
+**UNIFIED ACCOUNT** is enabled by default - you can trade both SPOT and FUTURES with the same API keys!
 
 ---
 

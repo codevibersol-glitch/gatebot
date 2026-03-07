@@ -33,8 +33,7 @@ class AppState:
         self._current_pair = "BTC/USDT"
         self._current_timeframe = "5m"
         
-        # Open positions (persisted across restarts)
-        self._positions = {}  # symbol -> position data
+
         
         # Callbacks for pair changes
         self._pair_callbacks: List[Callable] = []
@@ -86,45 +85,7 @@ class AppState:
             except Exception as e:
                 logger.error(f"Pair change callback error: {e}")
     
-    # ──────────────────────────────────────────────────────────────────
-    # POSITION MANAGEMENT
-    # ──────────────────────────────────────────────────────────────────
-    
-    def add_position(self, symbol: str, position_data: dict):
-        """Add or update a position."""
-        with self._lock:
-            self._positions[symbol] = position_data
-            logger.info(f"Position added: {symbol}")
-            self._save_state()
-    
-    def remove_position(self, symbol: str):
-        """Remove a position."""
-        with self._lock:
-            if symbol in self._positions:
-                del self._positions[symbol]
-                logger.info(f"Position removed: {symbol}")
-                self._save_state()
-    
-    def get_position(self, symbol: str) -> Optional[dict]:
-        """Get position data for a symbol."""
-        with self._lock:
-            return self._positions.get(symbol)
-    
-    def get_all_positions(self) -> dict:
-        """Get all positions."""
-        with self._lock:
-            return self._positions.copy()
-    
-    def has_position(self, symbol: str) -> bool:
-        """Check if position exists for symbol."""
-        with self._lock:
-            return symbol in self._positions
-    
-    def clear_all_positions(self):
-        """Clear all positions."""
-        with self._lock:
-            self._positions.clear()
-            self._save_state()
+
     
     # ──────────────────────────────────────────────────────────────────
     # PERSISTENCE
@@ -135,8 +96,7 @@ class AppState:
         try:
             state = {
                 "current_pair": self._current_pair,
-                "current_timeframe": self._current_timeframe,
-                "positions": self._positions
+                "current_timeframe": self._current_timeframe
             }
             STATE_FILE.parent.mkdir(exist_ok=True)
             STATE_FILE.write_text(json.dumps(state, indent=2))
@@ -150,8 +110,6 @@ class AppState:
                 state = json.loads(STATE_FILE.read_text())
                 self._current_pair = state.get("current_pair", "BTC/USDT")
                 self._current_timeframe = state.get("current_timeframe", "5m")
-                self._positions = state.get("positions", {})
-                logger.info(f"State loaded: {len(self._positions)} positions")
         except Exception as e:
             logger.error(f"Load state error: {e}")
     
@@ -160,7 +118,6 @@ class AppState:
         with self._lock:
             self._current_pair = "BTC/USDT"
             self._current_timeframe = "5m"
-            self._positions.clear()
             self._save_state()
 
 

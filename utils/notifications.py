@@ -45,14 +45,28 @@ def email_notify(cfg: dict, subject: str, body: str) -> bool:
         return False
 
 
-def telegram_notify(token: str, chat_id: str, title: str, message: str) -> bool:
+def telegram_notify(token: str, chat_id: str, title: str, message: str, parse_mode: str = "Markdown") -> bool:
     """
     Send Telegram message via Bot API.
-    Returns True on success.
+    
+    Args:
+        token: Bot token from @BotFather
+        chat_id: Target chat ID
+        title: Message title (prepended to message)
+        message: Message body (supports Markdown or HTML)
+        parse_mode: "Markdown" or "HTML" (default: Markdown)
+    
+    Returns:
+        True on success
     """
     try:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = {"chat_id": chat_id, "text": f"{title}\n{message}"}
+        data = {
+            "chat_id": chat_id,
+            "text": f"{title}\n\n{message}",
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": False
+        }
         resp = requests.post(url, json=data)
         result = resp.json()
         if result.get("ok"):
